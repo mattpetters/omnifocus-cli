@@ -5,13 +5,19 @@
 
 A command-line interface for OmniFocus on macOS.
 
+> **Fork notice:** this is a fork of [stephendolan/omnifocus-cli](https://github.com/stephendolan/omnifocus-cli). It is adding an interactive terminal UI (`of-tui`), inspired by [linear-tui](https://github.com/k1-c/linear-tui), for managing OmniFocus from the terminal. The layout follows the OmniFocus 4 app (sidebar of Inbox, Projects, Tags, Forecast, Flagged, Perspectives, plus a task list and an inspector), but it is built around keyboard-driven terminal workflows. The TUI is planned and not built yet; everything below describes the existing CLI and MCP server.
+
 ## Installation
+
+Upstream release (does not include this fork's changes):
 
 ```bash
 bun install -g @stephendolan/omnifocus-cli
 ```
 
-Requires [Bun](https://bun.sh) and macOS with OmniFocus installed.
+This fork, from source: see [Development](#development).
+
+Requires macOS with OmniFocus installed. The built CLI runs under Node (>= 22.12); [Bun](https://bun.sh) is the dev toolchain.
 
 ## Quick Start
 
@@ -191,12 +197,31 @@ of task list --flagged | jq '.[] | {name, due}'  # Specific fields
 ## Development
 
 ```bash
-git clone https://github.com/stephendolan/omnifocus-cli.git
+git clone https://github.com/mattpetters/omnifocus-cli.git
 cd omnifocus-cli
 bun install
-bun run dev     # Watch mode
-bun link        # Link globally as `of`
 ```
+
+| Task | Command |
+|------|---------|
+| Run from source | `bun run dev -- <args>` (e.g. `bun run dev -- task list --flagged`) |
+| Build `dist/cli.js` | `bun run build` |
+| Run the build | `node dist/cli.js <args>` |
+| Link globally as `of` | `bun run link` (builds, then `bun link`) |
+| Test | `bun run build && bun test` |
+| Typecheck | `bun run typecheck` |
+| Lint | `bun run lint` |
+| Format | `bun run format` (check only: `bun run format:check`) |
+
+Notes:
+
+- `bun run dev` runs `src/cli.ts` directly, with no watch mode. It injects `__VERSION__` from `package.json` through `bun --define`, which tsup does for the build. Running `bun src/cli.ts` without the script fails with `__VERSION__ is not defined`.
+- Some tests run `dist/cli.js`, so build before `bun test`, or those suites fail.
+- An `of` already on your `PATH` may be the upstream release. To exercise your working tree, use `bun run dev` or `node dist/cli.js`.
+- Every command hits your real OmniFocus database, which syncs to your devices. Use read-only commands (`list`, `view`, `count`, `stats`) while developing.
+- Commit `bun.lock` with every `package.json` change; CI installs with `--frozen-lockfile`.
+
+See [AGENTS.md](AGENTS.md) for architecture (JXA bridge, command and MCP layout, exit-code rules).
 
 ## License
 
