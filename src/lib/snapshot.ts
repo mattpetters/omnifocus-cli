@@ -66,7 +66,8 @@ export interface SnapTask {
   added: string | null;
   modified: string | null;
   notifications: SnapNotification[];
-  attachmentCount: number;
+  /** File names of embedded attachments, in OmniFocus's order. */
+  attachments: string[];
   linkedFileUrls: string[];
 }
 
@@ -100,6 +101,26 @@ export interface SnapTag {
   childIds: string[];
   allowsNextAction: boolean;
   childrenAreMutuallyExclusive: boolean;
+  /** Read through OmniFocus's AppleScript dictionary; Omni Automation has no tag locations. */
+  location: TagPlace | null;
+}
+
+/** A tag's physical place, for Nearby. */
+export interface TagPlace {
+  name: string;
+  latitude: number;
+  longitude: number;
+  radius: number | null;
+  trigger: 'arriving' | 'leaving' | null;
+}
+
+/** How a custom perspective lays out its items, from its file representation. */
+export interface PerspectiveLayout {
+  /** "project" keeps the outline; "context" is a flat list. */
+  viewMode: string;
+  /** Grouping, e.g. none, project, context (tag), due, defer, completed, added, changed, flagged. */
+  collation: string | null;
+  sort: string | null;
 }
 
 export interface SnapPerspective {
@@ -108,6 +129,11 @@ export interface SnapPerspective {
   kind: 'builtin' | 'custom';
   rules: unknown[] | null;
   aggregation: 'all' | 'any' | 'none' | null;
+  layout: PerspectiveLayout | null;
+  /** A custom perspective's icon color as #RRGGBB, when it has one. */
+  color: string | null;
+  /** Base64 of the perspective's Info-v3.plist, decoded in Node; dropped after decoding. */
+  plist?: string | null;
 }
 
 /** OmniFocus preferences the TUI follows, read from Omni Automation's settings. */
@@ -219,6 +245,16 @@ export type Edit =
       rules: unknown[];
       aggregation: 'all' | 'any' | 'none';
     }
+  | { op: 'task.addAttachment'; id: string; name: string; base64: string }
+  | { op: 'task.removeAttachment'; id: string; index: number }
+  | { op: 'perspective.rename'; id: string; name: string }
+  | { op: 'perspective.delete'; id: string }
+  /** Applied through AppleScript before the rest of the batch (see OmniFocus.applyEdits). */
+  | {
+      op: 'tag.setLocation';
+      id: string;
+      location: (Omit<TagPlace, 'trigger'> & { trigger: 'arriving' | 'leaving' }) | null;
+    }
   | { op: 'db.cleanUp' }
   | { op: 'db.undo' }
   | { op: 'db.redo' }
@@ -308,7 +344,7 @@ const BUILD_SNAPSHOT = `
         relativeOffset: relativeOffset(n),
         snoozed: n.isSnoozed,
       })),
-      attachmentCount: t.attachments.length,
+      attachments: t.attachments.map((a, i) => a.preferredFilename || a.filename || 'attachment ' + (i + 1)),
       linkedFileUrls: t.linkedFileURLs.map((u) => u.string),
     }));
 
@@ -340,11 +376,21 @@ const BUILD_SNAPSHOT = `
       childIds: g.children.map((c) => c.id.primaryKey),
       allowsNextAction: g.allowsNextAction,
       childrenAreMutuallyExclusive: g.childrenAreMutuallyExclusive,
+      location: null,
     }));
+
+    const perspectivePlist = (p) => {
+      try {
+        const info = p.fileWrapper().children.find((c) => /^Info.*\\.plist$/.test(c.preferredFilename || ''));
+        return info && info.contents ? info.contents.toBase64() : null;
+      } catch (e) {
+        return null;
+      }
+    };
 
     const builtIns = ['Inbox', 'Forecast', 'Flagged', 'Projects', 'Tags', 'Nearby', 'Review'];
     const perspectives = builtIns
-      .map((name) => ({ id: name.toLowerCase(), name, kind: 'builtin', rules: null, aggregation: null }))
+      .map((name) => ({ id: name.toLowerCase(), name, kind: 'builtin', rules: null, aggregation: null, layout: null, color: null }))
       .concat(
         Perspective.Custom.all.map((p) => ({
           id: p.identifier,
@@ -352,6 +398,9 @@ const BUILD_SNAPSHOT = `
           kind: 'custom',
           rules: p.archivedFilterRules || null,
           aggregation: p.archivedTopLevelFilterAggregation || null,
+          layout: null,
+          color: p.iconColor ? '#' + p.iconColor.hex.replace(/^#/, '').slice(0, 6) : null,
+          plist: perspectivePlist(p),
         }))
       );
 
@@ -597,6 +646,24 @@ const APPLY_EDITS = `
           p.archivedTopLevelFilterAggregation = e.aggregation;
           return [];
         }
+        case 'task.addAttachment':
+          task(e.id).addAttachment(FileWrapper.withContents(e.name, Data.fromBase64(e.base64)));
+          return [];
+        case 'task.removeAttachment': {
+          const t = task(e.id);
+          if (e.index < 0 || e.index >= t.attachments.length) fail('No attachment at index ' + e.index);
+          t.removeAttachmentAtIndex(e.index);
+          return [];
+        }
+        case 'perspective.rename': {
+          const p = Perspective.Custom.byIdentifier(e.id) || fail('Perspective not found: ' + e.id);
+          p.name = e.name;
+          return [];
+        }
+        case 'perspective.delete': {
+          deleteObject(Perspective.Custom.byIdentifier(e.id) || fail('Perspective not found: ' + e.id));
+          return [];
+        }
         case 'db.cleanUp': cleanUp(); return [];
         case 'db.undo': undo(); return [];
         case 'db.redo': redo(); return [];
@@ -626,5 +693,16 @@ export function editsScript(edits: Edit[]): string {
   return `${BUILD_SNAPSHOT}\n${APPLY_EDITS}\n(() => {
     const r = applyEdits(${JSON.stringify(edits)});
     return JSON.stringify({ error: r.error, created: r.created, snapshot: buildSnapshot() });
+  })();`;
+}
+
+/** Returns one attachment's bytes as base64; OmniFocus is sandboxed, so Node writes the file. */
+export function attachmentScript(taskId: string, index: number): string {
+  return `(() => {
+    const t = Task.byIdentifier(${JSON.stringify(taskId)});
+    if (!t) throw new Error('Task not found: ' + ${JSON.stringify(taskId)});
+    const a = t.attachments[${JSON.stringify(index)}];
+    if (!a) throw new Error('No attachment at index ' + ${JSON.stringify(index)});
+    return JSON.stringify({ name: a.preferredFilename || a.filename || 'attachment', base64: a.contents ? a.contents.toBase64() : '' });
   })();`;
 }

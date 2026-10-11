@@ -148,8 +148,11 @@ describe('views', () => {
     expect(outline('search', { search: 'work' })).toEqual(['header:Folders', '  folder:Work']);
   });
 
-  test('nearby explains why it is empty', () => {
-    expect(view('nearby').rows[0].label).toContain('device location');
+  test('nearby without places or a location says how to set them', () => {
+    const rows = view('nearby').rows;
+    expect(rows.map((r) => r.kind)).toEqual(['note', 'note']);
+    expect(rows[0].label).toBe('No location · Ctrl+K › Set my location');
+    expect(rows[1].label).toContain('Set tag location');
   });
 
   test('custom perspectives evaluate their rules', () => {
@@ -169,12 +172,143 @@ describe('views', () => {
   });
 });
 
+describe('places, calendar, and perspective layout', () => {
+  const placed = () => {
+    const snap = fixtureSnapshot();
+    snap.tags[0].location = {
+      name: 'Corner store',
+      latitude: 32.72,
+      longitude: -117.16,
+      radius: 0.2,
+      trigger: 'arriving',
+    };
+    snap.tags[2].location = {
+      name: 'Office',
+      latitude: 32.96,
+      longitude: -117.16,
+      radius: 0.2,
+      trigger: 'leaving',
+    };
+    return buildIndex(snap);
+  };
+  const spec = (perspective: string, extra: Partial<ViewSpec> = {}): ViewSpec => ({
+    perspective,
+    availability: 'remaining',
+    filter: '',
+    search: '',
+    focus: [],
+    folded: new Set(),
+    now: NOW,
+    ...extra,
+  });
+
+  test('nearby lists placed tags nearest first, with distances', () => {
+    const v = buildView(
+      placed(),
+      spec('nearby', { location: { latitude: 32.7157, longitude: -117.1611, label: 'downtown' } })
+    );
+    expect(v.rows.map((r) => `${r.kind}:${r.label}${r.context ? ` (${r.context})` : ''}`)).toEqual([
+      'note:From downtown · Ctrl+K › Set my location',
+      'tag:Errands (489 m)',
+      'task:Buy milk (Home)',
+      'tag:Waiting (27 km)',
+    ]);
+  });
+
+  test('nearby without a location still lists places', () => {
+    const v = buildView(placed(), spec('nearby'));
+    expect(v.rows.filter((r) => r.kind === 'tag').map((r) => r.context)).toEqual([
+      'Corner store',
+      'Office',
+    ]);
+  });
+
+  test('forecast puts calendar events at the top of their days', () => {
+    const at = (d: number, h: number) => new Date(2026, 9, d, h).toISOString();
+    const calendar = {
+      access: 'full' as const,
+      events: [
+        {
+          id: 'e1',
+          title: 'Standup',
+          start: at(10, 9),
+          end: at(10, 10),
+          allDay: false,
+          calendar: 'Work',
+          location: null,
+        },
+        {
+          id: 'e2',
+          title: 'Trip',
+          start: new Date(2026, 9, 11).toISOString(),
+          end: new Date(2026, 9, 13).toISOString(),
+          allDay: true,
+          calendar: 'Home',
+          location: null,
+        },
+      ],
+    };
+    const rows = buildView(ix, spec('forecast', { calendar })).rows.map(
+      (r) => `${r.kind}:${r.label}`
+    );
+    expect(rows.slice(2)).toEqual([
+      'header:Today · Sat, Oct 10',
+      'event:Standup',
+      'task:Write spec',
+      'task:Draft',
+      'task:Review draft',
+      'header:Tomorrow · Sun, Oct 11',
+      'event:Trip',
+      'header:Mon, Oct 12',
+      'event:Trip',
+      'task:Ship',
+    ]);
+  });
+
+  test('forecast says how to get events when access is missing', () => {
+    const rows = buildView(
+      ix,
+      spec('forecast', { calendar: { access: 'writeOnly', events: [] } })
+    ).rows;
+    expect(rows.find((r) => r.kind === 'note')?.label).toContain('Allow calendar access');
+  });
+
+  test('custom perspectives follow their grouping and sort', () => {
+    const snap = fixtureSnapshot();
+    const p = snap.perspectives.find((x) => x.id === 'errandsP')!;
+    p.rules = [{ actionAvailability: 'remaining' }];
+    const out = (layout: typeof p.layout) => {
+      p.layout = layout;
+      return buildView(buildIndex(snap), spec('errandsP')).rows.map((r) => `${r.kind}:${r.label}`);
+    };
+    expect(out({ viewMode: 'context', collation: 'none', sort: 'name' }).slice(0, 3)).toEqual([
+      'task:Buy milk',
+      'task:Call dentist',
+      'task:Draft',
+    ]);
+    expect(out({ viewMode: 'context', collation: 'context', sort: 'none' })).toContain(
+      'header:Errands'
+    );
+    expect(out({ viewMode: 'context', collation: 'due', sort: 'due' }).slice(0, 2)).toEqual([
+      'header:Fri, Oct 9',
+      'task:Call dentist',
+    ]);
+    expect(out({ viewMode: 'context', collation: 'flagged', sort: 'none' })[0]).toBe(
+      'header:Not Flagged'
+    );
+    const warnings: string[] = [];
+    p.layout = { viewMode: 'context', collation: 'mystery', sort: 'alsoMystery' };
+    buildView(buildIndex(snap), spec('errandsP')).warnings.forEach((w) => warnings.push(w));
+    expect(warnings).toHaveLength(2);
+  });
+});
+
 describe('rules', () => {
   const run = (rules: unknown[], aggregation: 'all' | 'any' | 'none' | null = null) => {
     const warnings: string[] = [];
     const names = evaluatePerspective(
       ix,
-      { id: 'x', name: 'x', kind: 'custom', rules, aggregation },
+      { id: 'x', name: 'x', kind: 'custom', rules, aggregation, layout: null, color: null },
       NOW,
       warnings
     ).map((t) => t.id);

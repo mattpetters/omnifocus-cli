@@ -1,4 +1,5 @@
 import type { SnapFolder, SnapProject, SnapTag, SnapTask, Snapshot } from '../lib/snapshot.js';
+import { distanceKm, type CalendarResult, type GeoPoint } from '../lib/system.js';
 import { addDays, isSameDay, startOfDay } from './dates.js';
 import { evaluatePerspective } from './rules.js';
 
@@ -156,7 +157,7 @@ export function focusedProjectIds(ix: Index, focus: string[]): Set<string> | nul
   return out;
 }
 
-export type RowKind = 'task' | 'project' | 'folder' | 'tag' | 'header' | 'empty';
+export type RowKind = 'task' | 'project' | 'folder' | 'tag' | 'event' | 'header' | 'note' | 'empty';
 
 export interface Row {
   /** Unique within a view; a task listed under two tags gets two keys. */
@@ -183,6 +184,10 @@ export interface ViewSpec {
   /** Row keys whose fold state differs from the default (expanded). */
   folded: Set<string>;
   now: Date;
+  /** Calendar events for Forecast; null until read. */
+  calendar?: CalendarResult | null;
+  /** Where Nearby measures from; null when unknown. */
+  location?: GeoPoint | null;
 }
 
 export interface View {
@@ -292,6 +297,19 @@ class Builder {
     });
   }
 
+  /** An explanatory line that the cursor skips. */
+  note(label: string): void {
+    this.rows.push({
+      key: `note:${this.rows.length}`,
+      kind: 'note',
+      id: 'note',
+      depth: 0,
+      label,
+      foldable: false,
+      folded: false,
+    });
+  }
+
   empty(label: string): void {
     this.rows.push({
       key: 'empty',
@@ -334,9 +352,7 @@ export function buildView(ix: Index, spec: ViewSpec): View {
       reviewView(b);
       break;
     case 'nearby':
-      b.empty(
-        'Nearby lists tasks by location, which needs the device location. A terminal has none.'
-      );
+      nearbyView(b);
       break;
     case 'search':
       title = spec.search ? `Search: ${spec.search}` : 'Search';
@@ -462,14 +478,16 @@ function forecastView(b: Builder): void {
   const settings = ix.snap.settings;
   const today = startOfDay(spec.now);
   const days = Array.from({ length: 7 }, (_, i) => addDays(today, i));
-  const sections: { id: string; label: string; tasks: SnapTask[] }[] = [
-    { id: 'past', label: 'Past', tasks: [] },
+  type Section = { id: string; label: string; tasks: SnapTask[]; events: CalendarResult['events'] };
+  const sections: Section[] = [
+    { id: 'past', label: 'Past', tasks: [], events: [] },
     ...days.map((d, i) => ({
       id: `day${i}`,
       label: i === 0 ? `Today · ${fmtDay(d)}` : i === 1 ? `Tomorrow · ${fmtDay(d)}` : fmtDay(d),
       tasks: [] as SnapTask[],
+      events: [] as CalendarResult['events'],
     })),
-    { id: 'future', label: 'Future', tasks: [] },
+    { id: 'future', label: 'Future', tasks: [], events: [] },
   ];
   const sectionFor = (iso: string): number => {
     const d = new Date(iso);
@@ -497,11 +515,82 @@ function forecastView(b: Builder): void {
     for (const s of hit) sections[s].tasks.push(t);
   }
 
+  // Calendar events sit at the top of each day, as in OmniFocus.
+  const calendar = spec.calendar;
+  for (const e of calendar?.events ?? []) {
+    const start = new Date(e.start);
+    const end = new Date(e.end);
+    days.forEach((day, i) => {
+      const next = addDays(day, 1);
+      if (start < next && end > day) sections[i + 1].events.push(e);
+    });
+  }
+
   for (const s of sections) {
-    if (s.tasks.length === 0 && s.id !== 'day0') continue;
-    if (b.header(s.id, s.label, s.tasks.length)) continue;
+    const count = s.tasks.length + s.events.length;
+    if (count === 0 && s.id !== 'day0') continue;
+    if (b.header(s.id, s.label, count)) continue;
+    if (s.id === 'day0' && calendar && calendar.access !== 'full') {
+      b.note('Events hidden · Ctrl+K › Allow calendar access');
+    }
+    for (const e of s.events.sort((a, c) =>
+      a.allDay === c.allDay ? (a.start < c.start ? -1 : 1) : a.allDay ? -1 : 1
+    )) {
+      b.rows.push({
+        key: `${s.id}/e:${e.id}`,
+        kind: 'event',
+        id: e.id,
+        depth: 1,
+        label: e.title,
+        foldable: false,
+        folded: false,
+        context: e.calendar,
+      });
+    }
     for (const t of s.tasks) b.flatTask(t, 1, `${s.id}/`);
   }
+}
+
+function nearbyView(b: Builder): void {
+  const { ix, spec } = b;
+  const here = spec.location ?? null;
+  const placed = ix.snap.tags
+    .filter((g) => g.location && g.status !== 'dropped')
+    .map((g) => ({ g, km: here ? distanceKm(here, g.location!) : null }))
+    .sort((a, c) => (a.km ?? 0) - (c.km ?? 0) || a.g.name.localeCompare(c.g.name));
+  b.note(
+    here
+      ? `From ${here.label} · Ctrl+K › Set my location`
+      : 'No location · Ctrl+K › Set my location'
+  );
+  if (placed.length === 0) {
+    b.note('No tags have places · Ctrl+K › Set tag location');
+    return;
+  }
+  for (const { g, km } of placed) {
+    const tasks = (ix.tagTasks.get(g.id) ?? [])
+      .map((id) => ix.task.get(id)!)
+      .filter((t) => b.inFocus(t) && taskMatches(t, spec.availability, ix));
+    const folded = b.push({
+      key: `n:${g.id}`,
+      kind: 'tag',
+      id: g.id,
+      depth: 0,
+      label: g.name,
+      foldable: tasks.length > 0,
+      count: tasks.length,
+      context: km === null ? g.location!.name.split('\n')[0] : formatKm(km),
+    });
+    if (!folded) for (const t of tasks) b.flatTask(t, 1, `n:${g.id}/`);
+  }
+}
+
+export function formatKm(km: number): string {
+  return km < 1
+    ? `${Math.round(km * 1000)} m`
+    : km < 10
+      ? `${km.toFixed(1)} km`
+      : `${Math.round(km)} km`;
 }
 
 function fmtDay(d: Date): string {
@@ -557,29 +646,17 @@ function customView(b: Builder, id: string, warnings: string[]): void {
     b.inFocus(t)
   );
 
-  if (id === 'ProcessCompleted' || id === 'ProcessRecentChanges') {
-    const field = id === 'ProcessCompleted' ? 'completionDate' : 'modified';
-    const dated = matched.filter((t) => t[field]).sort((a, c) => (a[field]! > c[field]! ? -1 : 1));
-    let current = '';
-    let folded = false;
-    for (const t of dated) {
-      const day = fmtDay(new Date(t[field]!));
-      if (day !== current) {
-        current = day;
-        folded = b.header(
-          day,
-          day,
-          dated.filter((x) => fmtDay(new Date(x[field]!)) === day).length
-        );
-      }
-      if (!folded) b.flatTask(t, 1, `${day}/`);
-    }
+  const layout = perspective.layout;
+  const sorted = sortTasks(matched, layout?.sort ?? null, warnings);
+  const collation = layout?.collation ?? (layout?.viewMode === 'context' ? 'none' : 'project');
+  const groupOf = grouping(ix, collation, warnings);
+  if (!groupOf) {
+    for (const t of sorted) b.flatTask(t, 0, '');
     return;
   }
-
   const groups = new Map<string, SnapTask[]>();
-  for (const t of matched) {
-    const key = t.isProjectRoot ? 'Projects' : contextOf(ix, t);
+  for (const t of sorted) {
+    const key = groupOf(t);
     const list = groups.get(key);
     if (list) list.push(t);
     else groups.set(key, [t]);
@@ -588,6 +665,76 @@ function customView(b: Builder, id: string, warnings: string[]): void {
     if (b.header(name, name, tasks.length)) continue;
     for (const t of tasks) b.flatTask(t, 1, `${name}/`);
   }
+}
+
+const DATE_FIELD: Record<string, keyof SnapTask> = {
+  due: 'effectiveDue',
+  defer: 'effectiveDefer',
+  start: 'effectiveDefer',
+  planned: 'effectivePlanned',
+  completed: 'completionDate',
+  modified: 'modified',
+  changed: 'modified',
+  added: 'added',
+};
+/** Fields whose newest items come first, as OmniFocus sorts them. */
+const NEWEST_FIRST = new Set(['completed', 'modified', 'changed', 'added']);
+
+/** OmniFocus's perspective sort keys, read from the perspective's settings; unknown keys keep outline order. */
+function sortTasks(tasks: SnapTask[], sort: string | null, warnings: string[]): SnapTask[] {
+  if (!sort || sort === 'none' || sort === 'manual') return tasks;
+  const field = DATE_FIELD[sort];
+  if (field) {
+    const dir = NEWEST_FIRST.has(sort) ? -1 : 1;
+    return [...tasks].sort((a, c) => {
+      const x = a[field] as string | null;
+      const y = c[field] as string | null;
+      if (x === y) return 0;
+      if (!x) return 1;
+      if (!y) return -1;
+      return x < y ? -dir : dir;
+    });
+  }
+  if (sort === 'name') return [...tasks].sort((a, c) => a.name.localeCompare(c.name));
+  if (sort === 'flagged')
+    return [...tasks].sort((a, c) => Number(c.effectiveFlagged) - Number(a.effectiveFlagged));
+  if (sort === 'duration' || sort === 'estimate') {
+    return [...tasks].sort(
+      (a, c) => (a.estimatedMinutes ?? Infinity) - (c.estimatedMinutes ?? Infinity)
+    );
+  }
+  warnings.push(
+    `This perspective sorts by "${sort}", which the TUI does not know; showing outline order`
+  );
+  return tasks;
+}
+
+/** The group a task falls in under a perspective's grouping; null for an ungrouped list. */
+function grouping(
+  ix: Index,
+  collation: string,
+  warnings: string[]
+): ((t: SnapTask) => string) | null {
+  if (collation === 'none' || collation === 'ungrouped') return null;
+  if (collation === 'project' || collation === 'folder') {
+    return (t) => (t.isProjectRoot ? 'Projects' : contextOf(ix, t));
+  }
+  if (collation === 'context' || collation === 'tag') {
+    return (t) => (t.tagIds.length ? (ix.tag.get(t.tagIds[0])?.name ?? 'No Tag') : 'No Tag');
+  }
+  if (collation === 'flagged') return (t) => (t.effectiveFlagged ? 'Flagged' : 'Not Flagged');
+  const field = DATE_FIELD[collation];
+  if (field) {
+    const none = `No ${collation === 'modified' ? 'change' : collation} date`;
+    return (t) => {
+      const v = t[field] as string | null;
+      return v ? fmtDay(new Date(v)) : none;
+    };
+  }
+  warnings.push(
+    `This perspective groups by "${collation}", which the TUI does not know; grouping by project`
+  );
+  return (t) => (t.isProjectRoot ? 'Projects' : contextOf(ix, t));
 }
 
 function searchView(b: Builder): void {

@@ -1,18 +1,42 @@
 import { execFile, spawnSync } from 'node:child_process';
 import { mkdtempSync, readFileSync, rmSync, writeFileSync } from 'node:fs';
 import { tmpdir } from 'node:os';
-import { join } from 'node:path';
+import { basename, join } from 'node:path';
 import { render, renderToString, useApp, useInput, usePaste, type Key, type SuspendTerminal } from 'ink';
 import { useEffect, useReducer } from 'react';
 import { stripVTControlCharacters } from 'node:util';
 import { OmniFocus } from '../lib/omnifocus.js';
+import {
+  calendarEvents,
+  deviceLocation,
+  loadSavedLocation,
+  requestCalendarAccess,
+  saveLocation,
+} from '../lib/system.js';
 import { Controller, type Backend, type Host } from './controller.js';
 import { serveControl } from './control.js';
 import { Screen } from './view.js';
 
 export function omniBackend(): Backend {
   const of = new OmniFocus();
-  return { snapshot: () => of.getSnapshot(), apply: (edits) => of.applyEdits(edits) };
+  return {
+    snapshot: () => of.getSnapshot(),
+    apply: (edits) => of.applyEdits(edits),
+    calendar: calendarEvents,
+    requestCalendarAccess,
+    deviceLocation,
+    loadLocation: () => loadSavedLocation(),
+    saveLocation: (location) => saveLocation(location),
+    exportAttachment: async (taskId, index) => {
+      const { name, data } = await of.getAttachment(taskId, index);
+      const dir = mkdtempSync(join(tmpdir(), 'of-attachment-'));
+      const file = join(dir, basename(name) || 'attachment');
+      writeFileSync(file, data);
+      return file;
+    },
+    perspectiveInfo: (id) => of.getPerspectiveInfo(id),
+    importPerspective: (info) => of.importPerspective(info),
+  };
 }
 
 /** The current frame as plain text lines, exactly as the terminal would show it. */

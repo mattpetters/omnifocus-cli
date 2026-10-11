@@ -77,8 +77,8 @@ function taskTail(t: SnapTask): Field[] {
   if (t.completionDate)
     out.push({ label: 'Completed', value: formatLongDate(t.completionDate), tone: 'ok' });
   if (t.dropDate) out.push({ label: 'Dropped', value: formatLongDate(t.dropDate), tone: 'dim' });
-  if (t.attachmentCount)
-    out.push({ label: 'Attached', value: `${t.attachmentCount} file(s)`, tone: 'dim' });
+  for (const name of t.attachments)
+    out.push({ label: 'Attached', value: name, command: 'openAttachment' });
   for (const url of t.linkedFileUrls) out.push({ label: 'Linked', value: url, tone: 'dim' });
   out.push(
     { label: 'Added', value: formatLongDate(t.added), tone: 'dim' },
@@ -178,11 +178,39 @@ export function inspectorFields(c: Controller, row: Row | undefined): Field[] {
         value: g.childrenAreMutuallyExclusive ? 'Children are mutually exclusive' : 'No',
         command: 'mutuallyExclusive',
       },
+      {
+        label: 'Location',
+        value: g.location
+          ? `${g.location.name.split('\n')[0]} (${g.location.latitude.toFixed(4)}, ${g.location.longitude.toFixed(4)})`
+          : '',
+        command: 'tagLocation',
+      },
+      ...(g.location
+        ? [
+            {
+              label: 'Alert',
+              value: g.location.trigger === 'leaving' ? 'When leaving' : 'When arriving',
+              command: 'tagAlert',
+            },
+          ]
+        : []),
       { label: 'Tasks', value: `${remaining} remaining of ${tasks.length}`, tone: 'dim' },
       { label: 'ID', value: g.id, tone: 'dim', command: 'copyLink' },
     ];
   }
 
+  if (row.kind === 'event') {
+    const e = c.state.calendar?.events.find((x) => x.id === row.id);
+    if (!e) return [];
+    const fmt = (iso: string) => (e.allDay ? new Date(iso).toDateString() : formatLongDate(iso));
+    return [
+      { label: 'Event', value: e.title, tone: 'heading' },
+      { label: 'Calendar', value: e.calendar },
+      { label: 'Starts', value: e.allDay ? `${fmt(e.start)} (all day)` : fmt(e.start) },
+      { label: 'Ends', value: fmt(e.end) },
+      { label: 'Where', value: e.location ?? '' },
+    ];
+  }
   if (row.kind === 'header')
     return [
       {

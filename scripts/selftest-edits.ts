@@ -114,6 +114,40 @@ try {
   check('section moved', s.folders.find((f) => f.id === F)?.children[0]?.id === dupProj);
   check('project completed', s.projects.find((p) => p.id === dupProj)?.status === 'done');
 
+  // Attachments: embed, read back, remove.
+  const bytes = Buffer.from('zz-of-tui-selftest attachment\n');
+  const r7 = await run([{ op: 'task.addAttachment', id: T1, name: 'zz.txt', base64: bytes.toString('base64') }], 'attach');
+  check('attachment added', r7.snapshot.tasks.find((t) => t.id === T1)?.attachments.join() === 'zz.txt');
+  const got = await of.getAttachment(T1, 0);
+  check('attachment bytes round-trip', got.name === 'zz.txt' && got.data.equals(bytes), got.name);
+  const r8 = await run([{ op: 'task.removeAttachment', id: T1, index: 0 }], 'unattach');
+  check('attachment removed', r8.snapshot.tasks.find((t) => t.id === T1)?.attachments.length === 0);
+
+  // Tag location through AppleScript, then cleared.
+  const r9 = await run([{ op: 'tag.setLocation', id: G, location: { name: 'Selftest place', latitude: 32.72, longitude: -117.16, radius: 0.5, trigger: 'leaving' } }], 'tag location');
+  const loc = r9.snapshot.tags.find((g) => g.id === G)?.location;
+  check('tag location set', loc?.name === 'Selftest place' && Math.abs(loc.latitude - 32.72) < 1e-6 && loc.radius === 0.5 && loc.trigger === 'leaving', loc);
+  const r10 = await run([{ op: 'tag.setLocation', id: G, location: null }], 'clear tag location');
+  check('tag location cleared', r10.snapshot.tags.find((g) => g.id === G)?.location === null);
+
+  // Custom perspective: create by import, edit rules, rename, change layout by re-import, delete.
+  const uuid = `zzoftui${Date.now().toString(36)}`;
+  const info = { uuid, name: `${P} perspective`, version: '3.0.0.2', filterRules: JSON.stringify([{ actionStatus: 'flagged' }]), topLevelFilterAggregation: 'all', viewState: { viewMode: 'project', viewModeState: { project: { collation: 'project', sort: 'due' } } } };
+  await of.importPerspective(info);
+  let snapP = await of.getSnapshot();
+  let persp = snapP.perspectives.find((p) => p.id === uuid);
+  check('perspective created', persp?.name === `${P} perspective` && persp.layout?.collation === 'project' && persp.layout.sort === 'due', persp);
+  const r11 = await run([{ op: 'perspective.setRules', id: uuid, rules: [{ actionAvailability: 'available' }], aggregation: 'any' }, { op: 'perspective.rename', id: uuid, name: `${P} perspective 2` }], 'perspective rules + rename');
+  persp = r11.snapshot.perspectives.find((p) => p.id === uuid);
+  check('perspective rules + rename', persp?.name === `${P} perspective 2` && persp.aggregation === 'any' && JSON.stringify(persp.rules) === '[{"actionAvailability":"available"}]', persp);
+  const current = await of.getPerspectiveInfo(uuid);
+  await of.importPerspective({ ...current, uuid, name: `${P} perspective 3`, viewState: { viewMode: 'context', viewModeState: { context: { collation: 'due', sort: 'name' } } } });
+  snapP = await of.getSnapshot();
+  persp = snapP.perspectives.find((p) => p.id === uuid);
+  check('perspective layout replaced in place', snapP.perspectives.filter((p) => p.id === uuid).length === 1 && persp?.name === `${P} perspective 3` && persp.layout?.viewMode === 'context' && persp.layout.collation === 'due' && persp.aggregation === 'any', persp);
+  const r12 = await run([{ op: 'perspective.delete', id: uuid }], 'perspective delete');
+  check('perspective deleted', !r12.snapshot.perspectives.some((p) => p.id === uuid));
+
   const r6 = await run([{ op: 'project.uncomplete', id: dupProj }, { op: 'task.update', id: 'does-not-exist', fields: { name: 'x' } }, { op: 'task.update', id: T1, fields: { name: 'should not run' } }], 'error path', true);
   check('error stops the batch, earlier edits applied', r6.error === 'Task not found: does-not-exist' && r6.snapshot.projects.find((p) => p.id === dupProj)?.status !== 'done' && !r6.snapshot.tasks.some((t) => t.name === 'should not run'), r6.error);
 } catch (err) {
@@ -126,9 +160,10 @@ try {
   for (const t of s.tasks) if (t.name.startsWith(P) && !t.isProjectRoot && (t.inInbox || !t.projectId)) edits.push({ op: 'task.delete', id: t.id });
   for (const f of s.folders) if (f.name.startsWith(P)) edits.push({ op: 'folder.delete', id: f.id });
   for (const p of s.projects) if (s.tasks.find((t) => t.id === p.id)?.name.startsWith(P) && !s.folders.some((f) => f.name.startsWith(P) && f.id === p.folderId)) edits.push({ op: 'project.delete', id: p.id });
+  for (const p of s.perspectives) if (p.kind === 'custom' && p.name.startsWith(P)) edits.push({ op: 'perspective.delete', id: p.id });
   for (const g of s.tags) if (g.name.startsWith(P) && !(g.parentId && s.tags.find((x) => x.id === g.parentId)?.name.startsWith(P))) edits.push({ op: 'tag.delete', id: g.id });
   const r = await of.applyEdits(edits);
-  const left = [...r.snapshot.tasks.map((t) => t.name), ...r.snapshot.folders.map((f) => f.name), ...r.snapshot.tags.map((g) => g.name)].filter((n) => n.startsWith(P));
+  const left = [...r.snapshot.tasks.map((t) => t.name), ...r.snapshot.folders.map((f) => f.name), ...r.snapshot.tags.map((g) => g.name), ...r.snapshot.perspectives.map((p) => p.name)].filter((n) => n.startsWith(P));
   console.log(`cleanup: ${edits.length} deletes, error=${r.error}, leftover=${JSON.stringify(left)}`);
   if (left.length) failures++;
 }

@@ -12,16 +12,29 @@ import { fixtureSnapshot, NOW } from './fixture.js';
 
 let edits: Edit[][] = [];
 let copied: string[] = [];
+let opened: string[] = [];
+let imported: Record<string, unknown>[] = [];
+let savedLocation: unknown = 'unset';
 let snap: Snapshot;
 
 function make(width = 120, height = 30): Controller {
-  const host: Host = { openUrl: () => {}, copy: (t) => copied.push(t), quit: () => {} };
+  const host: Host = { openUrl: (u) => opened.push(u), copy: (t) => copied.push(t), quit: () => {} };
   return new Controller(
     {
       snapshot: async () => structuredClone(snap),
       apply: async (batch) => {
         edits.push(batch);
         return { error: null, created: batch.map(() => ['new1']), snapshot: structuredClone(snap) };
+      },
+      calendar: async () => ({ access: 'writeOnly', events: [] }),
+      saveLocation: (l) => {
+        savedLocation = l;
+      },
+      exportAttachment: async (taskId, index) => `/tmp/${taskId}-${index}`,
+      perspectiveInfo: async () => ({ uuid: 'errandsP', name: 'Errands Now', iconNameInBundle: 'keep-me', viewState: { viewMode: 'project', viewModeState: { project: { collation: 'none', sidebarFilter: 'x' } } } }),
+      importPerspective: async (info) => {
+        imported.push(info);
+        snap.perspectives.push({ id: info.uuid, name: info.name, kind: 'custom', rules: [], aggregation: null, layout: null, color: null });
       },
     },
     host,
@@ -45,6 +58,9 @@ const selected = (c: Controller) => c.currentRow()?.label;
 beforeEach(() => {
   edits = [];
   copied = [];
+  opened = [];
+  imported = [];
+  savedLocation = 'unset';
   snap = fixtureSnapshot();
 });
 
@@ -53,7 +69,7 @@ describe('navigation and rendering', () => {
     const c = await ready();
     const f = frame(c);
     expect(f).toContain('OmniFocus');
-    expect(f).toContain('1 Inbox');
+    expect(f).toContain('1 ▣ Inbox');
     expect(f).toContain('Call dentist');
     expect(f).toContain('Overdue'); // inspector status of the selected task
     expect(selected(c)).toBe('Call dentist');
@@ -397,18 +413,18 @@ describe('editing', () => {
     await c.idle();
     expect(edits[1]).toEqual([{ op: 'task.drop', id: 'ship', allOccurrences: true }]);
 
-    expect(c.runByTitle('edit perspective rules')).toContain('No command');
+    expect(c.runByTitle('edit perspective (rules')).toContain('No command');
     press(c, '9'); // Errands Now (custom)
-    expect(c.runByTitle('edit perspective rules')).toBeNull();
+    expect(c.runByTitle('edit perspective (rules')).toBeNull();
     const o = c.state.overlay as { value: string };
-    expect(JSON.parse(o.value)).toEqual({ aggregation: 'all', rules: [{ actionAvailability: 'available' }, { actionHasAnyOfTags: ['errands'] }] });
-    press(c, '<C-a>');
-    o.value = '{"aggregation":"any","rules":[{"actionStatus":"flagged"}]}';
+    const form = JSON.parse(o.value);
+    expect(form).toEqual({ name: 'Errands Now', aggregation: 'all', rules: [{ actionAvailability: 'available' }, { actionHasAnyOfTags: ['errands'] }], viewMode: 'project', grouping: 'none', sort: 'none' });
+    o.value = JSON.stringify({ ...form, aggregation: 'any', rules: [{ actionStatus: 'flagged' }] });
     press(c, '<C-s>');
     await c.idle();
     expect(edits[2]).toEqual([{ op: 'perspective.setRules', id: 'errandsP', rules: [{ actionStatus: 'flagged' }], aggregation: 'any' }]);
 
-    expect(c.runByTitle('edit perspective rules')).toBeNull();
+    expect(c.runByTitle('edit perspective (rules')).toBeNull();
     (c.state.overlay as { value: string }).value = '{not json';
     press(c, '<C-s>');
     expect(c.state.error).toContain('does not parse');
@@ -426,6 +442,105 @@ describe('editing', () => {
     press(c, '<Enter>');
     await c.idle();
     expect(edits[0]).toEqual([{ op: 'task.linkFile', id: 'call', path: import.meta.path }]);
+  });
+
+  test('attachments: open, add, remove', async () => {
+    const c = await ready();
+    press(c, 'j'); // Idea has two attachments
+    expect(c.fields().filter((f) => f.label === 'Attached').map((f) => f.value)).toEqual(['sketch.png', 'notes.pdf']);
+    expect(c.runByTitle('open attachment')).toBeNull();
+    press(c, '2'); // picker: second attachment
+    await new Promise((r) => setTimeout(r, 0));
+    expect(opened).toEqual(['/tmp/idea-1']);
+
+    expect(c.runByTitle('attach file')).toBeNull();
+    c.type('/no/such/file');
+    press(c, '<Enter>');
+    expect(c.state.error).toContain('No such file');
+    press(c, '<C-u>');
+    c.type(import.meta.path);
+    press(c, '<Enter>');
+    await c.idle();
+    const add = edits[0][0] as { op: string; name: string; base64: string };
+    expect(add.op).toBe('task.addAttachment');
+    expect(add.name).toBe('controller.test.tsx');
+    expect(Buffer.from(add.base64, 'base64').toString()).toContain('attachments: open, add, remove');
+
+    expect(c.runByTitle('remove attachment')).toBeNull();
+    press(c, '1y');
+    await c.idle();
+    expect(edits[1]).toEqual([{ op: 'task.removeAttachment', id: 'idea', index: 0 }]);
+  });
+
+  test('tag locations and my location', async () => {
+    const c = await ready();
+    press(c, '5'); // Errands
+    expect(c.runByTitle('set tag location')).toBeNull();
+    c.type('somewhere');
+    press(c, '<Enter>');
+    expect(c.state.error).toContain('latitude, longitude');
+    press(c, '<C-u>');
+    c.type('32.72, -117.16, 0.5; Corner store');
+    press(c, '<Enter>');
+    await c.idle();
+    expect(edits[0]).toEqual([{ op: 'tag.setLocation', id: 'errands', location: { latitude: 32.72, longitude: -117.16, radius: 0.5, name: 'Corner store', trigger: 'arriving' } }]);
+
+    snap.tags[0].location = { name: 'Corner store', latitude: 32.72, longitude: -117.16, radius: 0.5, trigger: 'arriving' };
+    await c.refresh();
+    expect(c.runByTitle('set tag location alert')).toBeNull();
+    press(c, '2');
+    await c.idle();
+    expect((edits[1][0] as { location: { trigger: string } }).location.trigger).toBe('leaving');
+
+    expect(c.runByTitle('set my location')).toBeNull();
+    c.type('errands');
+    press(c, '<Enter>');
+    expect(c.state.location).toEqual({ latitude: 32.72, longitude: -117.16, label: 'Errands' });
+    expect(savedLocation).toEqual(c.state.location);
+    press(c, '6');
+    expect(frame(c)).toContain('From Errands');
+  });
+
+  test('forecast shows the calendar access note', async () => {
+    const c = await ready();
+    press(c, '2');
+    expect(frame(c)).toContain('Events hidden · Ctrl+K › Allow calendar access');
+  });
+
+  test('perspectives: create, edit layout, rename, delete', async () => {
+    const c = await ready();
+    expect(c.runByTitle('new perspective')).toBeNull();
+    const o = c.state.overlay as { value: string };
+    o.value = JSON.stringify({ name: 'Quick wins', aggregation: 'all', rules: [{ actionWithinDuration: 15 }], viewMode: 'context', grouping: 'none', sort: 'duration' });
+    press(c, '<C-s>');
+    await c.idle();
+    await new Promise((r) => setTimeout(r, 10));
+    expect(imported[0]).toMatchObject({ name: 'Quick wins', filterRules: '[{"actionWithinDuration":15}]', topLevelFilterAggregation: 'all', viewState: { viewMode: 'context', viewModeState: { context: { collation: 'none', sort: 'duration' } } } });
+    expect(c.state.perspective).toBe(imported[0].uuid as string);
+
+    press(c, '9'); // Errands Now
+    expect(c.runByTitle('edit perspective (rules')).toBeNull();
+    const form = JSON.parse((c.state.overlay as { value: string }).value);
+    (c.state.overlay as { value: string }).value = JSON.stringify({ ...form, grouping: 'due', sort: 'due' });
+    press(c, '<C-s>');
+    await new Promise((r) => setTimeout(r, 10));
+    await c.idle();
+    // Settings it does not edit (the icon, the sidebar filter) survive the re-import.
+    expect(imported[1]).toMatchObject({ uuid: 'errandsP', iconNameInBundle: 'keep-me', viewState: { viewMode: 'project', viewModeState: { project: { collation: 'due', sort: 'due', sidebarFilter: 'x' } } } });
+
+    press(c, '9');
+    expect(c.runByTitle('rename perspective')).toBeNull();
+    press(c, '<C-u>');
+    c.type('Errands');
+    press(c, '<Enter>');
+    expect(c.runByTitle('delete perspective')).toBeNull();
+    press(c, 'y');
+    await c.idle();
+    expect(edits.slice(-2)).toEqual([
+      [{ op: 'perspective.rename', id: 'errandsP', name: 'Errands' }],
+      [{ op: 'perspective.delete', id: 'errandsP' }],
+    ]);
+    expect(c.state.perspective).toBe('inbox');
   });
 
   test('y copies the OmniFocus link; u undoes', async () => {

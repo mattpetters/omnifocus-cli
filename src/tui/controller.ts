@@ -3,6 +3,7 @@
 // rendering is a pure function of `controller.state`.
 
 import type { Edit, EditResult, Snapshot, SnapTask } from '../lib/snapshot.js';
+import type { CalendarAccess, CalendarResult, GeoPoint } from '../lib/system.js';
 import { buildCommands, type Command } from './commands.js';
 import { inspectorFields } from './inspector.js';
 import {
@@ -20,6 +21,16 @@ import {
 export interface Backend {
   snapshot(): Promise<Snapshot>;
   apply(edits: Edit[]): Promise<EditResult>;
+  /** Calendar events for Forecast; absent backends show none. */
+  calendar?(from: Date, to: Date): Promise<CalendarResult>;
+  requestCalendarAccess?(): Promise<CalendarAccess>;
+  deviceLocation?(ask: boolean): Promise<GeoPoint>;
+  loadLocation?(): GeoPoint | null;
+  saveLocation?(location: GeoPoint | null): void;
+  /** Writes an embedded attachment to a temporary file and returns its path. */
+  exportAttachment?(taskId: string, index: number): Promise<string>;
+  perspectiveInfo?(id: string): Promise<Record<string, unknown>>;
+  importPerspective?(info: Record<string, unknown> & { uuid: string; name: string }): Promise<void>;
 }
 
 export interface Host {
@@ -78,6 +89,8 @@ interface ViewState {
 
 export interface State {
   snap: Snapshot | null;
+  calendar: CalendarResult | null;
+  location: GeoPoint | null;
   loading: boolean;
   /** Labels of edits still in flight, oldest first. */
   saving: string[];
@@ -124,6 +137,8 @@ export class Controller {
     if (opts.now) this.now = opts.now;
     this.state = {
       snap: null,
+      calendar: null,
+      location: null,
       loading: false,
       saving: [],
       error: null,
@@ -206,7 +221,8 @@ export class Controller {
     if (!quiet) this.state.message = 'Loading…';
     this.emit();
     try {
-      const snap = await this.backend.snapshot();
+      if (!this.state.location) this.state.location = this.backend.loadLocation?.() ?? null;
+      const [snap] = await Promise.all([this.backend.snapshot(), this.refreshCalendar()]);
       this.setSnapshot(snap);
       if (!quiet) this.state.message = null;
       this.state.error = null;
@@ -216,6 +232,20 @@ export class Controller {
       this.state.loading = false;
       this.emit();
     }
+  }
+
+  /** Reads the next week of calendar events; failures leave Forecast without events rather than failing the load. */
+  async refreshCalendar(): Promise<void> {
+    if (!this.backend.calendar) return;
+    const from = new Date(this.now());
+    from.setHours(0, 0, 0, 0);
+    const to = new Date(from.getTime() + 7 * 86_400_000);
+    try {
+      this.state.calendar = await this.backend.calendar(from, to);
+    } catch {
+      this.state.calendar = { access: 'denied', events: [] };
+    }
+    this.viewCache = null;
   }
 
   setSnapshot(snap: Snapshot): void {
@@ -263,6 +293,9 @@ export class Controller {
       this.state.focus,
       [...vs.folded],
       now.toDateString(),
+      this.state.location,
+      this.state.calendar?.access,
+      this.state.calendar?.events.length,
     ]);
     if (this.viewCache?.snap === snap && this.viewCache.key === key) return this.viewCache.view;
     const view = buildView(this.ix, {
@@ -273,6 +306,8 @@ export class Controller {
       focus: this.state.focus,
       folded: vs.folded,
       now,
+      calendar: this.state.calendar,
+      location: this.state.location,
     });
     this.viewCache = { snap, key, view };
     return view;
@@ -284,7 +319,7 @@ export class Controller {
 
   currentRow(): Row | undefined {
     const row = this.rows()[this.state.cursor];
-    return row && row.kind !== 'empty' ? row : undefined;
+    return row && row.kind !== 'empty' && row.kind !== 'note' ? row : undefined;
   }
 
   currentTask(): SnapTask | undefined {
@@ -355,6 +390,11 @@ export class Controller {
     const s = this.state;
     s.cursor = Math.max(0, Math.min(s.cursor, rows.length - 1));
     // Headers are not selectable when something else is.
+    // Notes are explanations, never a cursor stop.
+    if (rows[s.cursor]?.kind === 'note') {
+      const next = rows.findIndex((r, i) => i > s.cursor && r.kind !== 'note');
+      if (next >= 0) s.cursor = next;
+    }
     if (rows[s.cursor]?.kind === 'header' && rows.some((r) => r.kind !== 'header')) {
       const next = rows.findIndex((r, i) => i > s.cursor && r.kind !== 'header');
       if (next >= 0 && rows[s.cursor + 1]?.kind !== 'header') s.cursor = next;
@@ -382,7 +422,13 @@ export class Controller {
       );
       return;
     }
-    s.cursor += delta;
+    const rows = this.rows();
+    let next = Math.max(0, Math.min(rows.length - 1, s.cursor + delta));
+    // Step over notes in the direction of travel.
+    const step = delta < 0 ? -1 : 1;
+    while (rows[next]?.kind === 'note' && next + step >= 0 && next + step < rows.length)
+      next += step;
+    if (rows[next]?.kind !== 'note') s.cursor = next;
     this.clampCursor();
   }
 

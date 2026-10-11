@@ -1,4 +1,7 @@
 import { execFile } from 'child_process';
+import { mkdtempSync, rmSync, writeFileSync } from 'fs';
+import { tmpdir } from 'os';
+import { join } from 'path';
 import { promisify } from 'util';
 import type {
   Task,
@@ -21,11 +24,14 @@ import type {
   FolderFilters,
 } from '../types.js';
 import {
+  attachmentScript,
   editsScript,
   snapshotScript,
   type Edit,
   type EditResult,
+  type PerspectiveLayout,
   type Snapshot,
+  type TagPlace,
 } from './snapshot.js';
 
 const execFileAsync = promisify(execFile);
@@ -250,10 +256,14 @@ export class OmniFocus {
     }
   `;
 
-  private async executeJXA(script: string, timeoutMs = 30000): Promise<string> {
+  private async executeJXA(
+    script: string,
+    timeoutMs = 30000,
+    maxBuffer = 10 * 1024 * 1024
+  ): Promise<string> {
     const osascript = execFileAsync('osascript', ['-l', 'JavaScript', '-'], {
       timeout: timeoutMs,
-      maxBuffer: 10 * 1024 * 1024,
+      maxBuffer,
     });
     // osascript's exit status reports failures; ignore EPIPE if it exits before reading stdin.
     osascript.child.stdin?.on('error', () => {});
@@ -435,13 +445,218 @@ export class OmniFocus {
   }
 
   async getSnapshot(): Promise<Snapshot> {
-    const output = await this.executeJXA(this.wrapOmniScript(snapshotScript()), 60000);
-    return JSON.parse(output);
+    const [output, locations] = await Promise.all([
+      this.executeJXA(this.wrapOmniScript(snapshotScript()), 60000),
+      this.tagLocations(),
+    ]);
+    return this.finishSnapshot(JSON.parse(output), locations);
   }
 
+  /**
+   * Runs a batch of edits and returns a fresh snapshot. Tag locations exist only
+   * in OmniFocus's AppleScript dictionary, so those edits run first, through
+   * AppleScript, and the rest run through Omni Automation.
+   */
   async applyEdits(edits: Edit[]): Promise<EditResult> {
-    const output = await this.executeJXA(this.wrapOmniScript(editsScript(edits)), 60000);
-    return JSON.parse(output);
+    for (const e of edits) {
+      if (e.op !== 'tag.setLocation') continue;
+      try {
+        await this.setTagPlace(e.id, e.location);
+      } catch (err) {
+        const snapshot = await this.getSnapshot();
+        return {
+          error: `Could not set the tag location: ${(err as Error).message}`,
+          created: [],
+          snapshot,
+        };
+      }
+    }
+    const rest = edits.filter((e) => e.op !== 'tag.setLocation');
+    const [output, locations] = await Promise.all([
+      this.executeJXA(this.wrapOmniScript(editsScript(rest)), 60000),
+      // Read after the AppleScript edits above, which have finished by now.
+      this.tagLocations(),
+    ]);
+    const result = JSON.parse(output) as EditResult;
+    result.snapshot = await this.finishSnapshot(result.snapshot, locations);
+    return result;
+  }
+
+  private async finishSnapshot(
+    snap: Snapshot,
+    locations: Map<string, TagPlace>
+  ): Promise<Snapshot> {
+    for (const g of snap.tags) g.location = locations.get(g.id) ?? null;
+    await Promise.all(
+      snap.perspectives.map(async (p) => {
+        if (p.plist) p.layout = layoutOf(await decodePlist(p.plist).catch(() => null));
+        delete p.plist;
+      })
+    );
+    return snap;
+  }
+
+  private async tagLocations(): Promise<Map<string, TagPlace>> {
+    const out = await this.executeJXA(`
+      const tags = Application('OmniFocus').defaultDocument.flattenedTags;
+      JSON.stringify({ ids: tags.id(), locations: tags.location() });
+    `);
+    const { ids, locations } = JSON.parse(out || '{"ids":[],"locations":[]}') as {
+      ids: string[];
+      locations: ({
+        name?: string;
+        latitude: number;
+        longitude: number;
+        radius?: number;
+        trigger?: string;
+      } | null)[];
+    };
+    const map = new Map<string, TagPlace>();
+    ids.forEach((id, i) => {
+      const l = locations[i];
+      // A cleared location still reads back as a record with just its trigger.
+      if (!l || typeof l.latitude !== 'number' || typeof l.longitude !== 'number') return;
+      map.set(id, {
+        name: l.name ?? '',
+        latitude: l.latitude,
+        longitude: l.longitude,
+        radius: l.radius ?? null,
+        trigger:
+          l.trigger === 'notify when arriving'
+            ? 'arriving'
+            : l.trigger === 'notify when leaving'
+              ? 'leaving'
+              : null,
+      });
+    });
+    return map;
+  }
+
+  /** Values travel as arguments, never inside the script text. */
+  private async setTagPlace(
+    id: string,
+    location: {
+      name: string;
+      latitude: number;
+      longitude: number;
+      radius: number | null;
+      trigger: 'arriving' | 'leaving';
+    } | null
+  ): Promise<void> {
+    const script = `
+      on run argv
+        tell application "OmniFocus" to tell default document
+          set t to first flattened tag whose id is (item 1 of argv)
+          set lat to (item 3 of argv) as real
+          set lon to (item 4 of argv) as real
+          set rad to (item 5 of argv) as real
+          if item 6 of argv is "leaving" then
+            set location of t to {name:item 2 of argv, latitude:lat, longitude:lon, radius:rad, trigger:notify when leaving}
+          else
+            set location of t to {name:item 2 of argv, latitude:lat, longitude:lon, radius:rad, trigger:notify when arriving}
+          end if
+        end tell
+      end run`;
+    if (!location) {
+      // Clearing leaves a record holding only the trigger; tagLocations() reads that as no location.
+      await execFileAsync(
+        'osascript',
+        [
+          '-e',
+          'on run argv\ntell application "OmniFocus" to tell default document to set location of (first flattened tag whose id is (item 1 of argv)) to missing value\nend run',
+          id,
+        ],
+        { timeout: 30000 }
+      );
+      return;
+    }
+    const args = [
+      id,
+      location.name,
+      String(location.latitude),
+      String(location.longitude),
+      String(location.radius ?? 0.2),
+      location.trigger,
+    ];
+    await execFileAsync('osascript', ['-e', script, ...args], { timeout: 30000 });
+  }
+
+  /** One embedded attachment's bytes. */
+  async getAttachment(taskId: string, index: number): Promise<{ name: string; data: Buffer }> {
+    const out = JSON.parse(
+      await this.executeJXA(
+        this.wrapOmniScript(attachmentScript(taskId, index)),
+        120000,
+        512 * 1024 * 1024
+      )
+    );
+    return { name: out.name, data: Buffer.from(out.base64, 'base64') };
+  }
+
+  /** A custom perspective's settings, as stored in its file representation. */
+  async getPerspectiveInfo(id: string): Promise<Record<string, unknown>> {
+    const b64 = await this.executeJXA(
+      this.wrapOmniScript(`(() => {
+        const p = Perspective.Custom.byIdentifier(${JSON.stringify(id)});
+        if (!p) throw new Error('Perspective not found: ' + ${JSON.stringify(id)});
+        const info = p.fileWrapper().children.find((c) => /^Info.*\\.plist$/.test(c.preferredFilename || ''));
+        return info && info.contents ? info.contents.toBase64() : '';
+      })();`)
+    );
+    if (!b64) throw new Error('This perspective has no settings file');
+    return decodePlist(b64);
+  }
+
+  /**
+   * Creates or replaces a custom perspective. Omni Automation cannot create one,
+   * but OmniFocus imports a .ofocus-perspective file opened in it, replacing
+   * the perspective with the same uuid. Resolves once OmniFocus shows it.
+   */
+  async importPerspective(
+    info: Record<string, unknown> & { uuid: string; name: string }
+  ): Promise<void> {
+    const dir = mkdtempSync(join(tmpdir(), 'of-perspective-'));
+    try {
+      const bundle = join(dir, `${info.name.replace(/[/:]/g, '-')}.ofocus-perspective`);
+      const json = join(dir, 'info.json');
+      writeFileSync(json, JSON.stringify(info));
+      await execFileAsync('mkdir', [bundle]);
+      await execFileAsync('plutil', [
+        '-convert',
+        'xml1',
+        '-o',
+        join(bundle, 'Info-v3.plist'),
+        json,
+      ]);
+      const windowCount = Number(await this.executeJXA(this.wrapOmniScript('document.windows.length')));
+      await execFileAsync('open', ['-g', '-a', 'OmniFocus', bundle]);
+      const uuid = JSON.stringify(info.uuid);
+      const check = this.wrapOmniScript(
+        `(() => { const p = Perspective.Custom.byIdentifier(${uuid}); return p && p.name === ${JSON.stringify(info.name)} ? 'yes' : 'no'; })();`
+      );
+      // Opening the file also opens an OmniFocus window on the perspective; close the
+      // windows the import added (only those showing it), leaving the user's own.
+      const closeNew = this.wrapOmniScript(`(() => {
+        let extra = document.windows.length - ${windowCount};
+        for (const w of document.windows.slice()) {
+          if (extra <= 0) break;
+          const p = w.perspective;
+          if (p && p.identifier === ${uuid}) { w.close(); extra--; }
+        }
+        return String(document.windows.length - ${windowCount});
+      })();`);
+      let imported = false;
+      for (let i = 0; i < 60; i++) {
+        if (!imported) imported = (await this.executeJXA(check)) === 'yes';
+        // The window can appear just after the perspective does, so keep checking briefly.
+        if (imported && (await this.executeJXA(closeNew)) === '0' && i >= 8) return;
+        await new Promise((r) => setTimeout(r, 250));
+      }
+      if (!imported) throw new Error('OmniFocus did not import the perspective within 15 seconds');
+    } finally {
+      // OmniFocus copies the file on import; give it a moment before removing it.
+      setTimeout(() => rmSync(dir, { recursive: true, force: true }), 5000).unref();
+    }
   }
 
   async listTasks(filters: TaskFilters = {}): Promise<Task[]> {
@@ -1071,4 +1286,31 @@ export class OmniFocus {
     const output = await this.executeJXA(this.wrapOmniScript(omniScript));
     return JSON.parse(output);
   }
+}
+
+function decodePlist(base64: string): Promise<Record<string, unknown>> {
+  return new Promise((resolve, reject) => {
+    const child = execFile('plutil', ['-convert', 'json', '-o', '-', '-'], (err, stdout) => {
+      if (err) reject(err);
+      else {
+        try {
+          resolve(JSON.parse(stdout));
+        } catch (e) {
+          reject(e);
+        }
+      }
+    });
+    child.stdin?.on('error', () => {});
+    child.stdin?.end(Buffer.from(base64, 'base64'));
+  });
+}
+
+/** The active view mode's grouping and sort from a perspective's viewState. */
+function layoutOf(info: Record<string, unknown> | null): PerspectiveLayout | null {
+  const vs = info?.viewState as
+    | { viewMode?: string; viewModeState?: Record<string, { collation?: string; sort?: string }> }
+    | undefined;
+  if (!vs?.viewMode) return null;
+  const mode = vs.viewModeState?.[vs.viewMode] ?? {};
+  return { viewMode: vs.viewMode, collation: mode.collation ?? null, sort: mode.sort ?? null };
 }

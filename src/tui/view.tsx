@@ -148,6 +148,19 @@ function rowSegments(c: Controller, row: Row, now: Date): { segs: Seg[]; flex: n
     return { segs, flex: 0 };
   }
   if (row.kind === 'empty') return { segs: [{ text: `  ${row.label}`, dim: true }], flex: 0 };
+  if (row.kind === 'note') return { segs: [{ text: `  ${row.label}`, dim: true, color: 'yellow' }], flex: 0 };
+  if (row.kind === 'event') {
+    const e = c.state.calendar?.events.find((x) => x.id === row.id);
+    const when = !e ? '' : e.allDay ? 'all day' : `${new Date(e.start).toLocaleTimeString([], { hour: 'numeric', minute: '2-digit' })}–${new Date(e.end).toLocaleTimeString([], { hour: 'numeric', minute: '2-digit' })}`;
+    return {
+      segs: [{ text: ' ' }, { text: `${'  '.repeat(row.depth)}  ` }, { text: '▍ ', color: PERSPECTIVE_COLORS.forecast }, { text: row.label }],
+      flex: 3,
+      right: [
+        { seg: { text: ` ${row.context ?? ''}`, dim: true }, priority: 3 },
+        { seg: { text: ` ${when}`, color: PERSPECTIVE_COLORS.forecast }, priority: 8 },
+      ],
+    };
+  }
 
   if (row.kind === 'folder') {
     const f = ix.folder.get(row.id)!;
@@ -159,12 +172,15 @@ function rowSegments(c: Controller, row: Row, now: Date): { segs: Seg[]; flex: n
     const g = ix.tag.get(row.id)!;
     segs.push(
       { text: `${indent}${fold}` },
-      { text: '@ ', color: 'cyan' },
+      { text: '@ ', color: PERSPECTIVE_COLORS.tags },
       { text: row.label, bold: true, dim: g.status !== 'active', strike: g.status === 'dropped' }
     );
     if (g.status === 'on hold') segs.push({ text: ' (on hold)', dim: true });
     if (row.count) segs.push({ text: `  ${row.count}`, dim: true });
-    return { segs, flex: 2 };
+    const right: Meta[] = [];
+    if (g.location) right.push({ seg: { text: ' ⌖', color: PERSPECTIVE_COLORS.nearby }, priority: 5 });
+    if (row.context) right.push({ seg: { text: ` ${row.context}`, dim: true }, priority: 6 });
+    return { segs, flex: 2, right };
   }
 
   const t = ix.task.get(row.id);
@@ -176,7 +192,7 @@ function rowSegments(c: Controller, row: Row, now: Date): { segs: Seg[]; flex: n
   if (p) {
     const glyph = p.type === 'sequential' ? '⋮ ' : p.type === 'singleActions' ? '☰ ' : '◇ ';
     const inactive = p.status !== 'active';
-    segs.push({ text: glyph, color: p.status === 'done' ? 'green' : 'blue' });
+    segs.push({ text: glyph, color: p.status === 'done' ? 'green' : PERSPECTIVE_COLORS.projects });
     segs.push({ text: t.name, bold: true, dim: inactive, strike: p.status === 'dropped' || p.status === 'done' });
     if (p.status === 'on hold') segs.push({ text: ' (on hold)', dim: true });
   } else {
@@ -190,9 +206,9 @@ function rowSegments(c: Controller, row: Row, now: Date): { segs: Seg[]; flex: n
   const meta: Meta[] = [];
   if (t.note) meta.push({ seg: { text: ' ≡', dim: true }, priority: 1 });
   if (t.repetition) meta.push({ seg: { text: ' ↻', dim: true }, priority: 2 });
-  if (t.flagged) meta.push({ seg: { text: ' ⚑', color: '#ff8c00' }, priority: 7 });
+  if (t.flagged) meta.push({ seg: { text: ' ⚑', color: PERSPECTIVE_COLORS.flagged }, priority: 7 });
   if (t.tagIds.length && c.state.perspective !== 'tags') {
-    meta.push({ seg: { text: ` ${t.tagIds.map((id) => ix.tag.get(id)?.name).join(', ')}`, color: 'cyan', dim: true }, priority: 3 });
+    meta.push({ seg: { text: ` ${t.tagIds.map((id) => ix.tag.get(id)?.name).join(', ')}`, color: PERSPECTIVE_COLORS.tags }, priority: 3 });
   }
   if (row.context) meta.push({ seg: { text: ` ${row.context}`, dim: true }, priority: 4 });
   if (t.estimatedMinutes) meta.push({ seg: { text: ` ${formatMinutes(t.estimatedMinutes)}`, dim: true }, priority: 2 });
@@ -270,6 +286,32 @@ function listLines(c: Controller, width: number, height: number): ReactNode[] {
 
 // ── panes ───────────────────────────────────────────────────────────────────
 
+/**
+ * OmniFocus 4's own perspective colors, read from the named colors in its asset
+ * catalog (inboxColor, forecastColor, …), dark-appearance variants where it has
+ * them. Custom perspectives use their icon color, else defaultPerspectivesColor.
+ */
+export const PERSPECTIVE_COLORS: Record<string, string> = {
+  inbox: '#7272A3',
+  forecast: '#FF383C',
+  flagged: '#FF8D28',
+  projects: '#0088FF',
+  tags: '#9F46F2',
+  nearby: '#34C759',
+  review: '#6155F5',
+};
+const DEFAULT_PERSPECTIVE_COLOR = '#9F46F2';
+
+const PERSPECTIVE_GLYPHS: Record<string, string> = {
+  inbox: '▣',
+  forecast: '◷',
+  flagged: '⚑',
+  projects: '◇',
+  tags: '⌗',
+  nearby: '⌖',
+  review: '↻',
+};
+
 function sidebarLines(c: Controller, width: number, height: number): ReactNode[] {
   const s = c.state;
   const ix = c.index;
@@ -282,13 +324,18 @@ function sidebarLines(c: Controller, width: number, height: number): ReactNode[]
     const cursor = s.pane === 'sidebar' && i === s.sidebarCursor;
     const num = i < 9 ? `${i + 1} ` : '  ';
     const count = e.count ? String(e.count) : '';
-    const name = pad(` ${num}${e.name}`, width - count.length - 1);
+    const persp = s.snap!.perspectives.find((p) => p.id === e.id);
+    const color = PERSPECTIVE_COLORS[e.id] ?? persp?.color ?? DEFAULT_PERSPECTIVE_COLOR;
+    const glyph = PERSPECTIVE_GLYPHS[e.id] ?? '●';
+    const name = pad(e.name, width - count.length - 6);
     out.push(
       <Line
         key={e.id}
         width={width}
         segs={[
-          { text: name, bold: current, inverse: cursor, color: current && !cursor ? 'cyan' : undefined },
+          { text: ` ${num}`, inverse: cursor, dim: !cursor },
+          { text: `${glyph} `, color: cursor ? undefined : color, inverse: cursor },
+          { text: name, bold: current, inverse: cursor, color: current && !cursor ? color : undefined },
           { text: `${count} `, inverse: cursor, color: e.urgency === 'overdue' ? 'red' : e.urgency === 'dueSoon' ? 'yellow' : undefined, dim: !e.urgency },
         ]}
       />
@@ -309,7 +356,7 @@ function inspectorLines(c: Controller, width: number, height: number): ReactNode
   const fields = c.fields();
   const s = c.state;
   if (fields.length === 0) return [<Line key="none" segs={[{ text: ' Nothing selected', dim: true }]} width={width} />, ...blankLines(height - 1, width, 1)];
-  const labelW = 12;
+  const labelW = 13;
   const out: ReactNode[] = [];
   fields.forEach((f, i) => {
     const selected = s.pane === 'inspector' && i === s.inspectorCursor;

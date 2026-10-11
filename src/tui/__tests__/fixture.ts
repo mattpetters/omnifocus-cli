@@ -28,7 +28,7 @@ function task(partial: Partial<SnapTask> & Pick<SnapTask, 'id' | 'name'>): SnapT
     added: iso(2026, 9, 1),
     modified: iso(2026, 9, 1),
     notifications: [],
-    attachmentCount: 0,
+    attachments: [],
     linkedFileUrls: [],
     ...partial,
     effectiveDue: partial.effectiveDue ?? partial.due ?? null,
@@ -75,6 +75,7 @@ export function fixtureSnapshot(): Snapshot {
       defer: iso(2026, 10, 20, 0),
       status: 'blocked',
       note: 'about rockets',
+      attachments: ['sketch.png', 'notes.pdf'],
     }),
     task({
       id: 'launch',
@@ -204,6 +205,7 @@ export function fixtureSnapshot(): Snapshot {
         childIds: ['hardware'],
         allowsNextAction: true,
         childrenAreMutuallyExclusive: false,
+        location: null,
       },
       {
         id: 'hardware',
@@ -213,6 +215,7 @@ export function fixtureSnapshot(): Snapshot {
         childIds: [],
         allowsNextAction: true,
         childrenAreMutuallyExclusive: false,
+        location: null,
       },
       {
         id: 'waiting',
@@ -222,6 +225,7 @@ export function fixtureSnapshot(): Snapshot {
         childIds: [],
         allowsNextAction: false,
         childrenAreMutuallyExclusive: false,
+        location: null,
       },
     ],
     perspectives: [
@@ -231,6 +235,8 @@ export function fixtureSnapshot(): Snapshot {
         kind: 'builtin' as const,
         rules: null,
         aggregation: null,
+        layout: null,
+        color: null,
       })),
       {
         id: 'ProcessCompleted',
@@ -238,6 +244,8 @@ export function fixtureSnapshot(): Snapshot {
         kind: 'custom',
         rules: [{ actionAvailability: 'completed' }],
         aggregation: null,
+        layout: { viewMode: 'context', collation: 'completed', sort: 'completed' },
+        color: null,
       },
       {
         id: 'errandsP',
@@ -245,6 +253,8 @@ export function fixtureSnapshot(): Snapshot {
         kind: 'custom',
         rules: [{ actionAvailability: 'available' }, { actionHasAnyOfTags: ['errands'] }],
         aggregation: 'all',
+        layout: null,
+        color: '#34C759',
       },
     ],
     inboxIds: ['call', 'idea'],

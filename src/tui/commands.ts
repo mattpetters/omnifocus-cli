@@ -2,9 +2,9 @@
 // and `of tui run <title>` all read this one list, so a command added here is
 // reachable everywhere at once.
 
-import { existsSync } from 'node:fs';
+import { copyFileSync, existsSync, readFileSync, statSync } from 'node:fs';
 import { homedir } from 'node:os';
-import { resolve } from 'node:path';
+import { basename, dirname, join, resolve } from 'node:path';
 import type {
   Edit,
   Location,
@@ -14,6 +14,7 @@ import type {
   SnapTask,
   TagLocation,
 } from '../lib/snapshot.js';
+import { parseLatLng } from '../lib/system.js';
 import type { Controller, PickItem } from './controller.js';
 import {
   formatEditableDate,
@@ -976,40 +977,416 @@ function pickLink(c: Controller, title: string, then: (url: string) => void): vo
   );
 }
 
-function editPerspectiveRules(c: Controller): void {
+interface PerspectiveForm {
+  name: string;
+  aggregation: 'all' | 'any' | 'none';
+  rules: unknown[];
+  /** "project" keeps the outline, "context" lists actions flat. */
+  viewMode: string;
+  grouping: string;
+  sort: string;
+}
+
+const PERSPECTIVE_HELP =
+  'grouping: none, project, context (tag), due, defer, planned, completed, modified, added, flagged · sort: none, due, defer, planned, completed, modified, added, name, flagged, duration · rules: see README';
+
+function readForm(text: string): PerspectiveForm | string {
+  let f: Partial<PerspectiveForm>;
+  try {
+    f = JSON.parse(text);
+  } catch (err) {
+    return `Not saved, the JSON does not parse: ${(err as Error).message}`;
+  }
+  if (typeof f.name !== 'string' || !f.name.trim()) return 'Not saved: "name" is required';
+  if (!Array.isArray(f.rules)) return 'Not saved: "rules" must be a list';
+  const aggregation = f.aggregation ?? 'all';
+  if (!['all', 'any', 'none'].includes(aggregation))
+    return 'Not saved: "aggregation" is all, any, or none';
+  return {
+    name: f.name.trim(),
+    aggregation,
+    rules: f.rules,
+    viewMode: f.viewMode === 'context' ? 'context' : 'project',
+    grouping: f.grouping || 'none',
+    sort: f.sort || 'none',
+  };
+}
+
+/** Writes a form into a perspective's settings file, keeping everything else it holds. */
+function applyForm(info: Record<string, unknown>, f: PerspectiveForm): Record<string, unknown> {
+  const viewState =
+    (info.viewState as { viewModeState?: Record<string, Record<string, unknown>> }) ?? {};
+  const modes = viewState.viewModeState ?? {};
+  return {
+    ...info,
+    name: f.name,
+    filterRules: JSON.stringify(f.rules),
+    topLevelFilterAggregation: f.aggregation,
+    viewState: {
+      ...viewState,
+      viewMode: f.viewMode,
+      viewModeState: {
+        ...modes,
+        [f.viewMode]: { ...modes[f.viewMode], collation: f.grouping, sort: f.sort },
+      },
+    },
+  };
+}
+
+function savePerspective(
+  c: Controller,
+  info: Record<string, unknown> & { uuid: string; name: string },
+  label: string
+): void {
+  c.state.saving.push(label);
+  c.emit();
+  c.backend.importPerspective!(info)
+    .then(async () => {
+      await c.refresh(true);
+      c.setPerspective(info.uuid);
+      c.state.message = `${label} ✓`;
+    })
+    .catch((err: unknown) => {
+      c.state.error = `${label} failed: ${(err as Error).message}`;
+    })
+    .finally(() => {
+      c.state.saving.splice(c.state.saving.indexOf(label), 1);
+      c.emit();
+    });
+}
+
+function newPerspective(c: Controller): void {
+  if (!c.backend.importPerspective) return;
+  const template: PerspectiveForm = {
+    name: 'New Perspective',
+    aggregation: 'all',
+    rules: [{ actionAvailability: 'available' }, { actionStatus: 'flagged' }],
+    viewMode: 'project',
+    grouping: 'project',
+    sort: 'due',
+  };
+  void c.editLongText(
+    `New perspective (JSON) — ${PERSPECTIVE_HELP}`,
+    JSON.stringify(template, null, 2),
+    (text) => {
+      const f = readForm(text);
+      if (typeof f === 'string') {
+        c.state.error = f;
+        return;
+      }
+      const uuid = `oftui${Math.random().toString(36).slice(2, 10)}`;
+      savePerspective(
+        c,
+        applyForm({ uuid, version: '3.0.0.2' }, f) as Record<string, unknown> & {
+          uuid: string;
+          name: string;
+        },
+        `Perspective "${f.name}" created`
+      );
+    }
+  );
+}
+
+function editPerspective(c: Controller): void {
   const p = c.state.snap?.perspectives.find((x) => x.id === c.state.perspective);
   if (!p || p.kind !== 'custom') return;
-  const initial = JSON.stringify(
-    { aggregation: p.aggregation ?? 'all', rules: p.rules ?? [] },
-    null,
-    2
+  const current: PerspectiveForm = {
+    name: p.name,
+    aggregation: p.aggregation ?? 'all',
+    rules: p.rules ?? [],
+    viewMode: p.layout?.viewMode ?? 'project',
+    grouping: p.layout?.collation ?? 'none',
+    sort: p.layout?.sort ?? 'none',
+  };
+  void c.editLongText(
+    `${p.name} (JSON) — ${PERSPECTIVE_HELP}`,
+    JSON.stringify(current, null, 2),
+    (text) => {
+      const f = readForm(text);
+      if (typeof f === 'string') {
+        c.state.error = f;
+        return;
+      }
+      const layoutChanged =
+        f.name !== current.name ||
+        f.viewMode !== current.viewMode ||
+        f.grouping !== current.grouping ||
+        f.sort !== current.sort;
+      if (!layoutChanged || !c.backend.perspectiveInfo || !c.backend.importPerspective) {
+        // Rules alone change in place through Omni Automation.
+        void c.edit(
+          [{ op: 'perspective.setRules', id: p.id, rules: f.rules, aggregation: f.aggregation }],
+          `Rules saved for ${p.name}`
+        );
+        return;
+      }
+      // Name and layout live in the perspective's settings file; OmniFocus replaces the perspective when it is re-imported.
+      c.backend
+        .perspectiveInfo(p.id)
+        .then((info) =>
+          savePerspective(
+            c,
+            applyForm(info, f) as Record<string, unknown> & { uuid: string; name: string },
+            `Perspective "${f.name}" saved`
+          )
+        )
+        .catch((err: unknown) => {
+          c.state.error = `Could not read ${p.name}: ${(err as Error).message}`;
+          c.emit();
+        });
+    }
   );
-  void c.editLongText(`Rules for ${p.name} (JSON)`, initial, (text) => {
-    let parsed: { aggregation?: string; rules?: unknown };
-    try {
-      parsed = JSON.parse(text);
-    } catch (err) {
-      c.state.error = `Rules not saved, the JSON does not parse: ${(err as Error).message}`;
-      return;
-    }
-    const aggregation = parsed.aggregation ?? 'all';
-    if (!Array.isArray(parsed.rules) || !['all', 'any', 'none'].includes(aggregation)) {
-      c.state.error =
-        'Rules not saved: expected {"aggregation": "all"|"any"|"none", "rules": [...]}';
-      return;
-    }
-    void c.edit(
-      [
-        {
-          op: 'perspective.setRules',
-          id: p.id,
-          rules: parsed.rules,
-          aggregation: aggregation as 'all',
-        },
-      ],
-      `Rules saved for ${p.name}`
-    );
+}
+
+function currentCustomPerspective(c: Controller) {
+  const p = c.state.snap?.perspectives.find((x) => x.id === c.state.perspective);
+  return p?.kind === 'custom' ? p : undefined;
+}
+
+function renamePerspective(c: Controller): void {
+  const p = currentCustomPerspective(c);
+  if (!p) return;
+  c.prompt('Rename perspective', p.name, (v) => {
+    if (!v.trim()) return 'Name cannot be empty';
+    void c.edit([{ op: 'perspective.rename', id: p.id, name: v.trim() }], 'Perspective renamed');
   });
+}
+
+function deletePerspective(c: Controller): void {
+  const p = currentCustomPerspective(c);
+  if (!p) return;
+  c.confirm(`Delete the perspective "${p.name}"? Its tasks stay. (y/n)`, () => {
+    c.setPerspective('inbox');
+    void c.edit([{ op: 'perspective.delete', id: p.id }], `Perspective "${p.name}" deleted`);
+  });
+}
+
+// ── attachments ─────────────────────────────────────────────────────────────
+
+function pickAttachment(c: Controller, title: string, then: (index: number) => void): void {
+  const t = c.currentTask();
+  if (!t || t.attachments.length === 0) return;
+  if (t.attachments.length === 1) return then(0);
+  c.pick(
+    title,
+    t.attachments.map((name, i) => ({ id: String(i), label: name })),
+    ([i]) => then(Number(i))
+  );
+}
+
+function openAttachment(c: Controller): void {
+  const t = c.currentTask();
+  if (!t || !c.backend.exportAttachment) return;
+  pickAttachment(c, 'Open attachment', (index) => {
+    c.state.message = `Opening ${t.attachments[index]}…`;
+    c.backend.exportAttachment!(t.id, index)
+      .then((file) => {
+        c.host.openUrl(file);
+        c.state.message = `Opened ${t.attachments[index]}`;
+      })
+      .catch((err: unknown) => {
+        c.state.error = `Could not open the attachment: ${(err as Error).message}`;
+      })
+      .finally(() => c.emit());
+  });
+}
+
+function saveAttachment(c: Controller): void {
+  const t = c.currentTask();
+  if (!t || !c.backend.exportAttachment) return;
+  pickAttachment(c, 'Save attachment', (index) => {
+    const name = t.attachments[index];
+    c.prompt('Save to', join(homedir(), 'Downloads', name), (v) => {
+      const dest = resolve(v.trim().replace(/^~(?=\/|$)/, homedir()));
+      if (!existsSync(dirname(dest))) return `No such folder: ${dirname(dest)}`;
+      c.backend.exportAttachment!(t.id, index)
+        .then((file) => {
+          copyFileSync(file, dest);
+          c.state.message = `Saved ${dest}`;
+        })
+        .catch((err: unknown) => {
+          c.state.error = `Could not save the attachment: ${(err as Error).message}`;
+        })
+        .finally(() => c.emit());
+    });
+  });
+}
+
+const MAX_ATTACHMENT_BYTES = 100 * 1024 * 1024;
+
+function addAttachment(c: Controller): void {
+  const t = c.currentTask();
+  if (!t) return;
+  c.prompt(
+    'Attach file (path)',
+    '',
+    (v) => {
+      const path = resolve(v.trim().replace(/^~(?=\/|$)/, homedir()));
+      if (!v.trim()) return;
+      if (!existsSync(path) || !statSync(path).isFile()) return `No such file: ${path}`;
+      if (statSync(path).size > MAX_ATTACHMENT_BYTES)
+        return 'Files over 100 MB are better linked (Link file…) than embedded';
+      void c.edit(
+        [
+          {
+            op: 'task.addAttachment',
+            id: t.id,
+            name: basename(path),
+            base64: readFileSync(path).toString('base64'),
+          },
+        ],
+        `Attached ${basename(path)}`
+      );
+    },
+    { hint: 'the file is copied into OmniFocus and syncs with it' }
+  );
+}
+
+function removeAttachment(c: Controller): void {
+  const t = c.currentTask();
+  if (!t) return;
+  pickAttachment(c, 'Remove attachment', (index) => {
+    c.confirm(`Remove "${t.attachments[index]}" from "${t.name}"? (y/n)`, () => {
+      void c.edit([{ op: 'task.removeAttachment', id: t.id, index }], 'Attachment removed');
+    });
+  });
+}
+
+// ── places ──────────────────────────────────────────────────────────────────
+
+function setTagLocation(c: Controller): void {
+  const r = row(c);
+  if (r?.kind !== 'tag') return;
+  const g = c.index!.tag.get(r.id)!;
+  const loc = g.location;
+  const initial = loc
+    ? `${loc.latitude}, ${loc.longitude}${loc.radius ? `, ${loc.radius}` : ''}; ${loc.name.split('\n')[0]}`
+    : '';
+  c.prompt(
+    `Location of ${g.name}`,
+    initial,
+    (v) => {
+      const text = v.trim();
+      if (!text || text === 'none') {
+        void c.edit([{ op: 'tag.setLocation', id: g.id, location: null }], 'Tag location cleared');
+        return;
+      }
+      const [coords, ...nameParts] = text.split(';');
+      const parts = coords.split(',').map((x) => x.trim());
+      const point = parseLatLng(`${parts[0]}, ${parts[1] ?? ''}`);
+      if (!point)
+        return 'Use "latitude, longitude[, radius km][; name]", e.g. 32.71, -117.16, 0.5; Office';
+      const radius = parts[2] ? Number(parts[2]) : (loc?.radius ?? 0.2);
+      if (!(radius >= 0.1 && radius <= 10)) return 'Radius is 0.1 to 10 km';
+      void c.edit(
+        [
+          {
+            op: 'tag.setLocation',
+            id: g.id,
+            location: {
+              ...point,
+              radius,
+              name: nameParts.join(';').trim() || g.name,
+              trigger: loc?.trigger ?? 'arriving',
+            },
+          },
+        ],
+        'Tag location set'
+      );
+    },
+    { hint: 'latitude, longitude[, radius km][; name] · none clears' }
+  );
+}
+
+function setTagAlert(c: Controller): void {
+  const r = row(c);
+  if (r?.kind !== 'tag') return;
+  const g = c.index!.tag.get(r.id)!;
+  const loc = g.location;
+  if (!loc) return;
+  c.pick(
+    'Notify when',
+    [
+      { id: 'arriving', label: 'Arriving' },
+      { id: 'leaving', label: 'Leaving' },
+    ],
+    ([trigger]) => {
+      void c.edit(
+        [{ op: 'tag.setLocation', id: g.id, location: { ...loc, trigger: trigger as 'arriving' } }],
+        `Alert when ${trigger}`
+      );
+    },
+    { selected: [loc.trigger ?? 'arriving'] }
+  );
+}
+
+function setMyLocation(c: Controller): void {
+  const ix = c.index!;
+  c.prompt(
+    'My location',
+    c.state.location ? `${c.state.location.latitude}, ${c.state.location.longitude}` : '',
+    (v) => {
+      const text = v.trim();
+      if (!text || text === 'none') {
+        c.state.location = null;
+      } else {
+        const point = parseLatLng(text);
+        const tag = point
+          ? undefined
+          : ix.snap.tags.find((g) => g.location && g.name.toLowerCase() === text.toLowerCase());
+        if (!point && !tag)
+          return 'Use "latitude, longitude", or the name of a tag that has a location';
+        c.state.location = point
+          ? { ...point, label: text }
+          : {
+              latitude: tag!.location!.latitude,
+              longitude: tag!.location!.longitude,
+              label: tag!.name,
+            };
+      }
+      c.backend.saveLocation?.(c.state.location);
+      c.restoreCursor(null);
+      c.state.message = c.state.location
+        ? `Measuring from ${c.state.location.label}`
+        : 'Location cleared';
+    },
+    { hint: 'latitude, longitude · or a tag name with a location · none clears' }
+  );
+}
+
+function useMacLocation(c: Controller): void {
+  if (!c.backend.deviceLocation) return;
+  c.state.message = "Asking macOS for this Mac's location…";
+  c.backend
+    .deviceLocation(true)
+    .then((loc) => {
+      c.state.location = loc;
+      c.backend.saveLocation?.(loc);
+      c.restoreCursor(null);
+      c.state.message = "Using this Mac's location";
+    })
+    .catch((err: unknown) => {
+      c.state.error = (err as Error).message;
+    })
+    .finally(() => c.emit());
+}
+
+function allowCalendar(c: Controller): void {
+  if (!c.backend.requestCalendarAccess) return;
+  c.state.message = 'Waiting for the macOS calendar prompt…';
+  c.backend
+    .requestCalendarAccess()
+    .then(async (access) => {
+      await c.refreshCalendar();
+      c.state.message =
+        access === 'full'
+          ? 'Calendar events now show in Forecast'
+          : 'No full access: System Settings › Privacy & Security › Calendars, then Ctrl+R';
+    })
+    .catch((err: unknown) => {
+      c.state.error = `Calendar access: ${(err as Error).message}`;
+    })
+    .finally(() => c.emit());
 }
 
 function convertToProject(c: Controller): void {
@@ -1829,13 +2206,108 @@ export function buildCommands(_c: Controller): Command[] {
         }),
     },
     {
-      id: 'perspectiveRules',
-      title: 'Edit perspective rules…',
+      id: 'newPerspective',
+      title: 'New perspective…',
       group: 'View',
       keys: [],
-      when: (c) =>
-        c.state.snap?.perspectives.find((p) => p.id === c.state.perspective)?.kind === 'custom',
-      run: editPerspectiveRules,
+      when: (c) => !!c.backend.importPerspective,
+      run: newPerspective,
+    },
+    {
+      id: 'editPerspective',
+      title: 'Edit perspective (rules, grouping, sort)…',
+      group: 'View',
+      keys: [],
+      when: (c: Controller) => !!currentCustomPerspective(c),
+      run: editPerspective,
+    },
+    {
+      id: 'renamePerspective',
+      title: 'Rename perspective…',
+      group: 'View',
+      keys: [],
+      when: (c: Controller) => !!currentCustomPerspective(c),
+      run: renamePerspective,
+    },
+    {
+      id: 'deletePerspective',
+      title: 'Delete perspective…',
+      group: 'View',
+      keys: [],
+      when: (c: Controller) => !!currentCustomPerspective(c),
+      run: deletePerspective,
+    },
+    {
+      id: 'openAttachment',
+      title: 'Open attachment',
+      group: 'Other',
+      keys: [],
+      when: (c) => !!c.currentTask()?.attachments.length,
+      run: openAttachment,
+    },
+    {
+      id: 'saveAttachment',
+      title: 'Save attachment to…',
+      group: 'Other',
+      keys: [],
+      when: (c) => !!c.currentTask()?.attachments.length,
+      run: saveAttachment,
+    },
+    {
+      id: 'addAttachment',
+      title: 'Attach file…',
+      group: 'Edit',
+      keys: [],
+      when: (c) => !!c.currentTask(),
+      run: addAttachment,
+    },
+    {
+      id: 'removeAttachment',
+      title: 'Remove attachment…',
+      group: 'Edit',
+      keys: [],
+      when: (c) => !!c.currentTask()?.attachments.length,
+      run: removeAttachment,
+    },
+    {
+      id: 'tagLocation',
+      title: 'Set tag location…',
+      group: 'Tag',
+      keys: [],
+      when: isTag,
+      run: setTagLocation,
+    },
+    {
+      id: 'tagAlert',
+      title: 'Set tag location alert (arriving / leaving)…',
+      group: 'Tag',
+      keys: [],
+      when: (c) => isTag(c) && !!c.index?.tag.get(row(c)!.id)?.location,
+      run: setTagAlert,
+    },
+    {
+      id: 'myLocation',
+      title: 'Set my location (for Nearby)…',
+      group: 'View',
+      keys: [],
+      when: ready,
+      run: setMyLocation,
+    },
+    {
+      id: 'macLocation',
+      title: "Use this Mac's location (for Nearby)",
+      group: 'View',
+      keys: [],
+      when: (c) => !!c.backend.deviceLocation,
+      run: useMacLocation,
+    },
+    {
+      id: 'allowCalendar',
+      title: 'Allow calendar access (events in Forecast)',
+      group: 'View',
+      keys: [],
+      when: (c) => !!c.backend.requestCalendarAccess,
+      run: allowCalendar,
     },
 
     // Projects
