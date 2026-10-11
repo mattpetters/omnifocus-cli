@@ -6,7 +6,7 @@
 import dayjs from 'dayjs';
 import type { SnapPerspective, SnapTask } from '../lib/snapshot.js';
 import { parseDateInput } from './dates.js';
-import type { Index } from './model.js';
+import { isCompleted, isRemaining, type Index } from './model.js';
 
 type Rule = Record<string, unknown>;
 
@@ -120,9 +120,9 @@ class Ctx {
       case 'available':
         return AVAILABLE.has(t.status);
       case 'remaining':
-        return !t.completed && t.status !== 'dropped';
+        return isRemaining(t);
       case 'completed':
-        return t.completed;
+        return isCompleted(t);
       case 'dropped':
         return t.status === 'dropped';
       default:

@@ -30,6 +30,10 @@ export const AVAILABILITY_LABEL: Record<Availability, string> = {
 
 const AVAILABLE_STATUSES = new Set(['available', 'next', 'dueSoon', 'overdue']);
 
+/** Done, including through a completed parent or project, which OmniFocus reports in taskStatus but not in `completed`. */
+export const isCompleted = (t: SnapTask): boolean => t.completed || t.status === 'completed';
+export const isRemaining = (t: SnapTask): boolean => !isCompleted(t) && t.status !== 'dropped';
+
 export interface Index {
   snap: Snapshot;
   task: Map<string, SnapTask>;
@@ -101,13 +105,13 @@ function findFirstAvailableLeaf(ix: Index, ids: string[]): string | null {
 export function taskMatches(t: SnapTask, a: Availability, ix: Index): boolean {
   switch (a) {
     case 'remaining':
-      return !t.completed && t.status !== 'dropped';
+      return isRemaining(t);
     case 'available':
       return AVAILABLE_STATUSES.has(t.status);
     case 'firstAvailable':
       return ix.firstAvailable.has(t.id);
     case 'completed':
-      return t.completed;
+      return isCompleted(t);
     case 'dropped':
       return t.status === 'dropped';
     case 'all':
@@ -667,7 +671,7 @@ export interface SidebarEntry {
 }
 
 export function sidebarEntries(ix: Index, now: Date): SidebarEntry[] {
-  const remaining = (t: SnapTask) => !t.completed && t.status !== 'dropped';
+  const remaining = isRemaining;
   const today = startOfDay(now);
   const endOfToday = addDays(today, 1);
   const overdue = ix.snap.tasks.filter((t) => remaining(t) && t.status === 'overdue').length;

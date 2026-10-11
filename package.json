@@ -53,6 +53,7 @@
     "dayjs": "^1.11.23",
     "ink": "8.0.0",
     "react": "19.3.0",
+    "string-width": "8.3.0",
     "zod": "^4.6.5"
   },
   "devDependencies": {

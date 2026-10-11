@@ -149,6 +149,11 @@ export type SectionLocation =
   | { kind: 'folder'; folderId: string | null; at?: 'beginning' | 'ending' }
   | { kind: 'before' | 'after'; id: string; type: 'project' | 'folder' };
 
+/** Where a tag goes: inside a parent (`parentId: null` is the top level), or next to a sibling. */
+export type TagLocation =
+  | { kind: 'parent'; parentId: string | null; at?: 'beginning' | 'ending' }
+  | { kind: 'before' | 'after'; id: string };
+
 export interface TaskFields {
   name?: string;
   note?: string;
@@ -195,7 +200,7 @@ export type Edit =
   | { op: 'folder.create'; name: string; at?: SectionLocation }
   | { op: 'folder.update'; id: string; name?: string; status?: FolderStatus }
   | { op: 'folder.delete'; id: string }
-  | { op: 'tag.create'; name: string; parentId?: string | null }
+  | { op: 'tag.create'; name: string; at?: TagLocation }
   | {
       op: 'tag.update';
       id: string;
@@ -205,7 +210,7 @@ export type Edit =
       childrenAreMutuallyExclusive?: boolean;
     }
   | { op: 'tag.delete'; id: string }
-  | { op: 'tag.move'; ids: string[]; parentId: string | null }
+  | { op: 'tag.move'; ids: string[]; at: TagLocation }
   | { op: 'db.cleanUp' }
   | { op: 'db.undo' }
   | { op: 'db.redo' }
@@ -251,6 +256,13 @@ const BUILD_SNAPSHOT = `
             catchUpAutomatically: r.catchUpAutomatically,
           }
         : null;
+    const relativeOffset = (n) => {
+      try {
+        return n.relativeFireOffset;
+      } catch (e) {
+        return null;
+      }
+    };
     const sectionRef = (s) => ({ kind: s instanceof Project ? 'project' : 'folder', id: s.id.primaryKey });
 
     const tasks = flattenedTasks.map((t) => ({
@@ -284,7 +296,8 @@ const BUILD_SNAPSHOT = `
       notifications: t.notifications.map((n) => ({
         kind: lc(enumName(n.kind)),
         fireDate: iso(n.nextFireDate),
-        relativeOffset: typeof n.relativeFireOffset === 'number' ? n.relativeFireOffset : null,
+        // Reading relativeFireOffset throws on an absolute notification.
+        relativeOffset: relativeOffset(n),
         snoozed: n.isSnoozed,
       })),
       attachmentCount: t.attachments.length,
@@ -372,10 +385,17 @@ const BUILD_SNAPSHOT = `
 const APPLY_EDITS = `
   function applyEdits(edits) {
     const fail = (msg) => { throw new Error(msg); };
-    const task = (id) => Task.byIdentifier(id) || fail('Task not found: ' + id);
-    const project = (id) => Project.byIdentifier(id) || fail('Project not found: ' + id);
-    const folder = (id) => Folder.byIdentifier(id) || fail('Folder not found: ' + id);
-    const tag = (id) => Tag.byIdentifier(id) || fail('Tag not found: ' + id);
+    const created = [];
+    // "$2" names the first object created by edit 2 of this batch.
+    const ref = (id) => {
+      if (typeof id !== 'string' || id.charAt(0) !== '$') return id;
+      const made = created[Number(id.slice(1))];
+      return (made && made[0]) || fail('No object created by edit ' + id.slice(1));
+    };
+    const task = (id) => Task.byIdentifier(ref(id)) || fail('Task not found: ' + id);
+    const project = (id) => Project.byIdentifier(ref(id)) || fail('Project not found: ' + id);
+    const folder = (id) => Folder.byIdentifier(ref(id)) || fail('Folder not found: ' + id);
+    const tag = (id) => Tag.byIdentifier(ref(id)) || fail('Tag not found: ' + id);
     const date = (v) => (v ? new Date(v) : null);
 
     function location(at) {
@@ -395,6 +415,14 @@ const APPLY_EDITS = `
       }
       const sibling = at.type === 'project' ? project(at.id) : folder(at.id);
       return at.kind === 'before' ? sibling.before : sibling.after;
+    }
+
+    function tagLocation(at) {
+      if (!at) return tags.ending;
+      if (at.kind === 'before') return tag(at.id).before;
+      if (at.kind === 'after') return tag(at.id).after;
+      const parent = at.parentId ? tag(at.parentId) : tags;
+      return at.at === 'beginning' ? parent.beginning : parent.ending;
     }
 
     function setRepetition(target, r) {
@@ -534,10 +562,7 @@ const APPLY_EDITS = `
           return [];
         }
         case 'folder.delete': deleteObject(folder(e.id)); return [];
-        case 'tag.create': {
-          const dest = e.parentId ? tag(e.parentId).ending : tags.ending;
-          return ids([new Tag(e.name, dest)]);
-        }
+        case 'tag.create': return ids([new Tag(e.name, tagLocation(e.at))]);
         case 'tag.update': {
           const g = tag(e.id);
           if (e.name !== undefined) g.name = e.name;
@@ -551,7 +576,7 @@ const APPLY_EDITS = `
           return [];
         }
         case 'tag.delete': deleteObject(tag(e.id)); return [];
-        case 'tag.move': moveTags(e.ids.map(tag), e.parentId ? tag(e.parentId).ending : tags.ending); return [];
+        case 'tag.move': moveTags(e.ids.map(tag), tagLocation(e.at)); return [];
         case 'db.cleanUp': cleanUp(); return [];
         case 'db.undo': undo(); return [];
         case 'db.redo': redo(); return [];
@@ -560,7 +585,6 @@ const APPLY_EDITS = `
       }
     }
 
-    const created = [];
     let error = null;
     for (const e of edits) {
       try {
