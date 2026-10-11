@@ -51,11 +51,14 @@
     "@modelcontextprotocol/sdk": "^1.32.0",
     "commander": "^15.0.0",
     "dayjs": "^1.11.23",
+    "ink": "8.0.0",
+    "react": "19.3.0",
     "zod": "^4.6.5"
   },
   "devDependencies": {
     "@biomejs/biome": "^2.5.15",
     "@types/bun": "latest",
+    "@types/react": "19",
     "oxlint": "^1.86.0",
     "tsup": "^8.5.1",
     "typescript": "^7.0.2"

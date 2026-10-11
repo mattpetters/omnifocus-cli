@@ -20,6 +20,13 @@ import type {
   Folder,
   FolderFilters,
 } from '../types.js';
+import {
+  editsScript,
+  snapshotScript,
+  type Edit,
+  type EditResult,
+  type Snapshot,
+} from './snapshot.js';
 
 const execFileAsync = promisify(execFile);
 
@@ -425,6 +432,16 @@ export class OmniFocus {
     }
 
     return updates.join('\n    ');
+  }
+
+  async getSnapshot(): Promise<Snapshot> {
+    const output = await this.executeJXA(this.wrapOmniScript(snapshotScript()), 60000);
+    return JSON.parse(output);
+  }
+
+  async applyEdits(edits: Edit[]): Promise<EditResult> {
+    const output = await this.executeJXA(this.wrapOmniScript(editsScript(edits)), 60000);
+    return JSON.parse(output);
   }
 
   async listTasks(filters: TaskFilters = {}): Promise<Task[]> {
