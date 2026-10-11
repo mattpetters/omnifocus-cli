@@ -628,7 +628,9 @@ export class OmniFocus {
         join(bundle, 'Info-v3.plist'),
         json,
       ]);
-      const windowCount = Number(await this.executeJXA(this.wrapOmniScript('document.windows.length')));
+      const windowCount = Number(
+        await this.executeJXA(this.wrapOmniScript('document.windows.length'))
+      );
       await execFileAsync('open', ['-g', '-a', 'OmniFocus', bundle]);
       const uuid = JSON.stringify(info.uuid);
       const check = this.wrapOmniScript(
