@@ -610,7 +610,8 @@ export class OmniFocus {
   /**
    * Creates or replaces a custom perspective. Omni Automation cannot create one,
    * but OmniFocus imports a .ofocus-perspective file opened in it, replacing
-   * the perspective with the same uuid. Resolves once OmniFocus shows it.
+   * the perspective with the same uuid. Resolves once OmniFocus has it. Opening
+   * the file also opens an OmniFocus window; the commands that call this say so.
    */
   async importPerspective(
     info: Record<string, unknown> & { uuid: string; name: string }
@@ -628,33 +629,16 @@ export class OmniFocus {
         join(bundle, 'Info-v3.plist'),
         json,
       ]);
-      const windowCount = Number(
-        await this.executeJXA(this.wrapOmniScript('document.windows.length'))
-      );
+      // Known side effect: OmniFocus opens a new window for every imported file.
       await execFileAsync('open', ['-g', '-a', 'OmniFocus', bundle]);
-      const uuid = JSON.stringify(info.uuid);
       const check = this.wrapOmniScript(
-        `(() => { const p = Perspective.Custom.byIdentifier(${uuid}); return p && p.name === ${JSON.stringify(info.name)} ? 'yes' : 'no'; })();`
+        `(() => { const p = Perspective.Custom.byIdentifier(${JSON.stringify(info.uuid)}); return p && p.name === ${JSON.stringify(info.name)} ? 'yes' : 'no'; })();`
       );
-      // Opening the file also opens an OmniFocus window on the perspective; close the
-      // windows the import added (only those showing it), leaving the user's own.
-      const closeNew = this.wrapOmniScript(`(() => {
-        let extra = document.windows.length - ${windowCount};
-        for (const w of document.windows.slice()) {
-          if (extra <= 0) break;
-          const p = w.perspective;
-          if (p && p.identifier === ${uuid}) { w.close(); extra--; }
-        }
-        return String(document.windows.length - ${windowCount});
-      })();`);
-      let imported = false;
-      for (let i = 0; i < 60; i++) {
-        if (!imported) imported = (await this.executeJXA(check)) === 'yes';
-        // The window can appear just after the perspective does, so keep checking briefly.
-        if (imported && (await this.executeJXA(closeNew)) === '0' && i >= 8) return;
+      for (let i = 0; i < 40; i++) {
+        if ((await this.executeJXA(check)) === 'yes') return;
         await new Promise((r) => setTimeout(r, 250));
       }
-      if (!imported) throw new Error('OmniFocus did not import the perspective within 15 seconds');
+      throw new Error('OmniFocus did not import the perspective within 10 seconds');
     } finally {
       // OmniFocus copies the file on import; give it a moment before removing it.
       setTimeout(() => rmSync(dir, { recursive: true, force: true }), 5000).unref();

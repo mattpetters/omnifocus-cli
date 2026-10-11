@@ -509,7 +509,7 @@ describe('editing', () => {
 
   test('perspectives: create, edit layout, rename, delete', async () => {
     const c = await ready();
-    expect(c.runByTitle('new perspective')).toBeNull();
+    expect(c.runByTitle('new perspective… (opens an omnifocus window)')).toBeNull();
     const o = c.state.overlay as { value: string };
     o.value = JSON.stringify({ name: 'Quick wins', aggregation: 'all', rules: [{ actionWithinDuration: 15 }], viewMode: 'context', grouping: 'none', sort: 'duration' });
     press(c, '<C-s>');

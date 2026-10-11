@@ -1099,7 +1099,7 @@ function editPerspective(c: Controller): void {
     sort: p.layout?.sort ?? 'none',
   };
   void c.editLongText(
-    `${p.name} (JSON) — ${PERSPECTIVE_HELP}`,
+    `${p.name} (JSON; changing name, viewMode, grouping, or sort opens an OmniFocus window) — ${PERSPECTIVE_HELP}`,
     JSON.stringify(current, null, 2),
     (text) => {
       const f = readForm(text);
@@ -2207,7 +2207,7 @@ export function buildCommands(_c: Controller): Command[] {
     },
     {
       id: 'newPerspective',
-      title: 'New perspective…',
+      title: 'New perspective… (opens an OmniFocus window)',
       group: 'View',
       keys: [],
       when: (c) => !!c.backend.importPerspective,

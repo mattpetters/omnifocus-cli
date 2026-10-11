@@ -50,8 +50,11 @@ Press `?` for every shortcut and `Ctrl+K` (or `:`) for the command palette, whic
 
 - **Forecast** groups items into Past (overdue), Today, the next six days, and Future, following your OmniFocus settings for planned dates, deferred items, flagged items, and the Forecast tag.
 - **Review** lists projects due for review; `R` marks the project reviewed.
-- **Custom perspectives** are evaluated from their filter rules, so opening one never changes the OmniFocus window. [Omni's documented rules](https://omni-automation.com/omnifocus/perspective.html) are supported; a rule the TUI does not know shows a warning and matches nothing. Omni Automation does not expose a perspective's grouping or sorting, so the TUI groups by project (Completed and Changed group by day).
-- **Nearby** needs device location, which a terminal does not have, so it stays empty.
+- **Custom perspectives** are evaluated from their filter rules, so opening one never changes the OmniFocus window. [Omni's documented rules](https://omni-automation.com/omnifocus/perspective.html) are supported; a rule the TUI does not know shows a warning and matches nothing. Each perspective's own grouping and sort (read from its settings file) are followed, including Completed and Changed.
+- **Nearby** lists tags that have a place, nearest first. Distances need your location: "Use this Mac's location" in the palette asks macOS (Location Services for your terminal), or "Set my location" takes `latitude, longitude` or the name of a tag with a place. Give a tag a place with "Set tag location" (`latitude, longitude[, radius km][; name]`).
+- **Forecast calendar events** appear at the top of each day once your terminal app has Full Access to Calendars (System Settings › Privacy & Security › Calendars, or "Allow calendar access" in the palette). Until then Forecast shows a one-line note.
+
+The sidebar uses OmniFocus 4's own perspective colors, read from its asset catalog (`inboxColor`, `forecastColor`, …), and each custom perspective's icon color.
 
 `v` / `V` cycle the availability filter (Remaining, Available, First Available, Completed, Dropped, All) per perspective, `/` filters the current view as you type, and `F` focuses on the selected project or folder, as Focus does in OmniFocus.
 
@@ -87,7 +90,7 @@ Press `?` for every shortcut and `Ctrl+K` (or `:`) for the command palette, whic
 | `Ctrl+B` `i` | Hide the sidebar, the inspector |
 | `q` | Quit |
 
-The palette has the rest: set project status, review interval, and next review date; complete on a date; drop all occurrences of a repeating task; convert an action to a project; new folder or tag; link, open, and remove linked files; edit a custom perspective's rules as JSON; toggle "complete with last action", a tag's "allows next action", and mutually exclusive child tags; clean up; mark everything shown.
+The palette has the rest: set project status, review interval, and next review date; complete on a date; drop all occurrences of a repeating task; convert an action to a project; new folder or tag; link, open, and remove linked files; attach, open, save, and remove embedded attachments; set a tag's place and its arriving/leaving alert; create, edit (rules, grouping, sort), rename, and delete custom perspectives; toggle "complete with last action", a tag's "allows next action", and mutually exclusive child tags; clean up; mark everything shown.
 
 ### Typing dates, durations, and repeats
 
@@ -120,11 +123,10 @@ of tui quit
 
 These commands also drive an interactive `of tui` you have open. They work the interface only: the screen, the selection, key presses. To read or change OmniFocus data from a script, use the CLI commands or the [MCP server](#mcp-server); headless mode adds no data access of its own. The control socket is private to your user account.
 
-### Not available
+### Known side effects
 
-- Forecast shows OmniFocus items only; calendar events come from macOS Calendar and are not exposed to Omni Automation.
-- Attachments show as a count; opening embedded attachments is not supported (linked files open with the palette).
-- Creating a new custom perspective is not possible through Omni Automation; existing ones can have their rules edited.
+- **Creating a perspective, or changing its name, view mode, grouping, or sort, opens an OmniFocus window.** Omni Automation cannot create perspectives or write their layout, so the TUI writes a `.ofocus-perspective` file and opens it in OmniFocus, which imports it (replacing a perspective with the same id) and opens a window. Rules, renaming, and deleting go through Omni Automation and open nothing. The commands that open a window say so.
+- If OmniFocus is not running, any command (CLI or TUI) launches it.
 
 ## Commands
 
@@ -319,7 +321,7 @@ Notes:
 - Every command hits your real OmniFocus database, which syncs to your devices. Use read-only commands (`list`, `view`, `count`, `stats`) while developing.
 - Commit `bun.lock` with every `package.json` change; CI installs with `--frozen-lockfile`.
 - TUI tests (`src/tui/__tests__`) drive the controller against a fixture snapshot and never touch OmniFocus. To try the TUI against your database without a terminal, run `bun run dev -- tui --headless` and drive it with `bun run dev -- tui press …`.
-- After changing the edit interpreter in `src/lib/snapshot.ts`, run `bun scripts/selftest-edits.ts`: it runs every edit on throwaway `zz-of-tui-selftest` objects in your real database and deletes them.
+- After changing the edit interpreter in `src/lib/snapshot.ts`, run `bun scripts/selftest-edits.ts`: it runs every edit on throwaway `zz-of-tui-selftest` objects in your real database and deletes them. Its perspective step imports perspective files, so it opens OmniFocus windows.
 
 See [AGENTS.md](AGENTS.md) for architecture (JXA bridge, command and MCP layout, exit-code rules).
 
