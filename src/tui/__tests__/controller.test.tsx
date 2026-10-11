@@ -374,6 +374,60 @@ describe('editing', () => {
     expect(selected(c)).toBe('Review draft');
   });
 
+  test('palette ranks prefix and word matches before loose ones', async () => {
+    const c = await ready();
+    const titles = c.paletteMatches('>rev').map((m) => m.command?.title);
+    expect(titles[0]).toBe('Go to Review');
+    expect(c.paletteMatches('>due')[0].command?.title).toBe('Set due date…');
+  });
+
+  test('complete on a date, drop all occurrences, perspective rules', async () => {
+    const c = await ready();
+    expect(c.runByTitle('complete on date')).toBeNull();
+    press(c, '<C-u>');
+    c.type('yesterday');
+    press(c, '<Enter>');
+    await c.idle();
+    expect(edits[0]).toEqual([{ op: 'task.complete', id: 'call', date: new Date(2026, 9, 9, 0).toISOString() }]);
+
+    press(c, '4jjjjj'); // Ship repeats
+    expect(selected(c)).toBe('Ship');
+    expect(c.runByTitle('drop all occurrences')).toBeNull();
+    press(c, 'y');
+    await c.idle();
+    expect(edits[1]).toEqual([{ op: 'task.drop', id: 'ship', allOccurrences: true }]);
+
+    expect(c.runByTitle('edit perspective rules')).toContain('No command');
+    press(c, '9'); // Errands Now (custom)
+    expect(c.runByTitle('edit perspective rules')).toBeNull();
+    const o = c.state.overlay as { value: string };
+    expect(JSON.parse(o.value)).toEqual({ aggregation: 'all', rules: [{ actionAvailability: 'available' }, { actionHasAnyOfTags: ['errands'] }] });
+    press(c, '<C-a>');
+    o.value = '{"aggregation":"any","rules":[{"actionStatus":"flagged"}]}';
+    press(c, '<C-s>');
+    await c.idle();
+    expect(edits[2]).toEqual([{ op: 'perspective.setRules', id: 'errandsP', rules: [{ actionStatus: 'flagged' }], aggregation: 'any' }]);
+
+    expect(c.runByTitle('edit perspective rules')).toBeNull();
+    (c.state.overlay as { value: string }).value = '{not json';
+    press(c, '<C-s>');
+    expect(c.state.error).toContain('does not parse');
+    expect(edits).toHaveLength(3);
+  });
+
+  test('link file validates the path', async () => {
+    const c = await ready();
+    expect(c.runByTitle('link file')).toBeNull();
+    c.type('/definitely/not/here.txt');
+    press(c, '<Enter>');
+    expect(c.state.error).toContain('No such file');
+    press(c, '<C-u>');
+    c.type(import.meta.path);
+    press(c, '<Enter>');
+    await c.idle();
+    expect(edits[0]).toEqual([{ op: 'task.linkFile', id: 'call', path: import.meta.path }]);
+  });
+
   test('y copies the OmniFocus link; u undoes', async () => {
     const c = await ready();
     press(c, 'y');

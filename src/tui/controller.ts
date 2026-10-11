@@ -546,8 +546,10 @@ export class Controller {
     const cq = commandsOnly ? q.slice(1).trim() : q;
     const cmds = this.available()
       .filter((c) => !c.hidden)
-      .filter((c) => !cq || fuzzy(c.title, cq) || c.group.toLowerCase().includes(cq))
-      .map((command) => ({ command }));
+      .map((command) => ({ command, score: cq ? matchScore(command.title, cq) : 0 }))
+      .filter((m) => m.score >= 0)
+      .sort((a, b) => a.score - b.score)
+      .map(({ command }) => ({ command }));
     if (commandsOnly || !q || !this.ix) return cmds;
     const jumps: { jump: { id: string; label: string; detail: string } }[] = [];
     for (const p of this.state.snap!.perspectives) {
@@ -766,12 +768,12 @@ export class Controller {
     const submit = (!o.multiline && key === '<Enter>') || key === '<C-s>';
     if (submit) {
       this.state.overlay = null;
+      // Cleared first so a submit handler can report its own error.
+      this.state.error = null;
       const err = o.submit(o.value);
       if (typeof err === 'string') {
         this.state.overlay = o;
         this.state.error = err;
-      } else {
-        this.state.error = null;
       }
       return;
     }
@@ -949,6 +951,16 @@ function startsWith(full: string[], prefix: string[]): boolean {
 }
 
 /** Letters in order: `cs` finds "Change status". */
+/** Lower is better: 0 prefix, 1 word start, 2 substring, 3 letters in order, -1 no match. */
+export function matchScore(text: string, query: string): number {
+  const t = text.toLowerCase();
+  const q = query.toLowerCase();
+  if (t.startsWith(q)) return 0;
+  if (t.includes(` ${q}`)) return 1;
+  if (t.includes(q)) return 2;
+  return fuzzy(t, q) ? 3 : -1;
+}
+
 export function fuzzy(text: string, query: string): boolean {
   const t = text.toLowerCase();
   if (t.includes(query)) return true;

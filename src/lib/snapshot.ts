@@ -189,6 +189,8 @@ export type Edit =
   | { op: 'task.convertToProject'; id: string; folderId?: string | null }
   | { op: 'task.addNotification'; id: string; date?: string; offsetSeconds?: number }
   | { op: 'task.removeNotification'; id: string; index: number }
+  | { op: 'task.linkFile'; id: string; path: string }
+  | { op: 'task.unlinkFile'; id: string; url: string }
   | { op: 'project.create'; name: string; at?: SectionLocation; fields?: ProjectFields }
   | { op: 'project.update'; id: string; fields: ProjectFields }
   | { op: 'project.markReviewed'; id: string }
@@ -211,6 +213,12 @@ export type Edit =
     }
   | { op: 'tag.delete'; id: string }
   | { op: 'tag.move'; ids: string[]; at: TagLocation }
+  | {
+      op: 'perspective.setRules';
+      id: string;
+      rules: unknown[];
+      aggregation: 'all' | 'any' | 'none';
+    }
   | { op: 'db.cleanUp' }
   | { op: 'db.undo' }
   | { op: 'db.redo' }
@@ -577,6 +585,18 @@ const APPLY_EDITS = `
         }
         case 'tag.delete': deleteObject(tag(e.id)); return [];
         case 'tag.move': moveTags(e.ids.map(tag), tagLocation(e.at)); return [];
+        case 'task.linkFile': task(e.id).addLinkedFileURL(URL.fromPath(e.path, false, null)); return [];
+        case 'task.unlinkFile': {
+          const url = URL.fromString(e.url, null) || fail('Not a URL: ' + e.url);
+          task(e.id).removeLinkedFileWithURL(url);
+          return [];
+        }
+        case 'perspective.setRules': {
+          const p = Perspective.Custom.byIdentifier(e.id) || fail('Perspective not found: ' + e.id);
+          p.archivedFilterRules = e.rules;
+          p.archivedTopLevelFilterAggregation = e.aggregation;
+          return [];
+        }
         case 'db.cleanUp': cleanUp(); return [];
         case 'db.undo': undo(); return [];
         case 'db.redo': redo(); return [];

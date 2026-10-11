@@ -2,6 +2,9 @@
 // and `of tui run <title>` all read this one list, so a command added here is
 // reachable everywhere at once.
 
+import { existsSync } from 'node:fs';
+import { homedir } from 'node:os';
+import { resolve } from 'node:path';
 import type {
   Edit,
   Location,
@@ -921,6 +924,94 @@ function removeNotification(c: Controller): void {
   );
 }
 
+function completeOn(c: Controller): void {
+  const targets = c.targetTasks();
+  if (targets.length === 0) return;
+  c.prompt('Completed on', 'today', (v) => {
+    const parsed = parseDateInput(v, 'defer', c.state.snap!.settings, c.now());
+    if (!parsed.ok || !parsed.value) return parsed.ok ? 'Enter a date' : parsed.error;
+    c.state.marked.clear();
+    void c.edit(
+      targets.map((t) => ({ op: 'task.complete', id: t.id, date: parsed.value! }) as Edit),
+      `Completed ${plural(targets.length, 'item')}`
+    );
+  });
+}
+
+function dropAllOccurrences(c: Controller): void {
+  const t = c.currentTask();
+  if (!t?.repetition) return;
+  c.confirm(`Drop "${t.name}" and stop it repeating? (y/n)`, () => {
+    void c.edit([{ op: 'task.drop', id: t.id, allOccurrences: true }], 'Dropped all occurrences');
+  });
+}
+
+function linkFile(c: Controller): void {
+  const t = c.currentTask();
+  if (!t) return;
+  c.prompt(
+    'Link file (path)',
+    '',
+    (v) => {
+      const path = v.trim().replace(/^~(?=\/|$)/, homedir());
+      if (!path) return;
+      if (!existsSync(path)) return `No such file: ${path}`;
+      void c.edit([{ op: 'task.linkFile', id: t.id, path: resolve(path) }], 'File linked');
+    },
+    { hint: 'a path on this Mac; OmniFocus stores a link, not a copy' }
+  );
+}
+
+function pickLink(c: Controller, title: string, then: (url: string) => void): void {
+  const t = c.currentTask();
+  if (!t || t.linkedFileUrls.length === 0) return;
+  if (t.linkedFileUrls.length === 1) return then(t.linkedFileUrls[0]);
+  c.pick(
+    title,
+    t.linkedFileUrls.map((u) => ({
+      id: u,
+      label: decodeURIComponent(u.replace(/^file:\/\//, '')),
+    })),
+    ([u]) => then(u)
+  );
+}
+
+function editPerspectiveRules(c: Controller): void {
+  const p = c.state.snap?.perspectives.find((x) => x.id === c.state.perspective);
+  if (!p || p.kind !== 'custom') return;
+  const initial = JSON.stringify(
+    { aggregation: p.aggregation ?? 'all', rules: p.rules ?? [] },
+    null,
+    2
+  );
+  void c.editLongText(`Rules for ${p.name} (JSON)`, initial, (text) => {
+    let parsed: { aggregation?: string; rules?: unknown };
+    try {
+      parsed = JSON.parse(text);
+    } catch (err) {
+      c.state.error = `Rules not saved, the JSON does not parse: ${(err as Error).message}`;
+      return;
+    }
+    const aggregation = parsed.aggregation ?? 'all';
+    if (!Array.isArray(parsed.rules) || !['all', 'any', 'none'].includes(aggregation)) {
+      c.state.error =
+        'Rules not saved: expected {"aggregation": "all"|"any"|"none", "rules": [...]}';
+      return;
+    }
+    void c.edit(
+      [
+        {
+          op: 'perspective.setRules',
+          id: p.id,
+          rules: parsed.rules,
+          aggregation: aggregation as 'all',
+        },
+      ],
+      `Rules saved for ${p.name}`
+    );
+  });
+}
+
 function convertToProject(c: Controller): void {
   const t = c.currentTask();
   if (!t || t.isProjectRoot) return;
@@ -1194,8 +1285,8 @@ export function buildCommands(_c: Controller): Command[] {
       },
     },
     {
-      id: 'sidebarFromList',
-      title: 'Sidebar',
+      id: 'inspectorToList',
+      title: 'Back to the list (from the inspector)',
       group: 'Move',
       keys: ['h', '<Left>'],
       hidden: true,
@@ -1205,8 +1296,8 @@ export function buildCommands(_c: Controller): Command[] {
       },
     },
     {
-      id: 'listFromSidebar',
-      title: 'List',
+      id: 'sidebarToList',
+      title: 'Into the list (from the sidebar)',
       group: 'Move',
       keys: ['l', '<Right>'],
       hidden: true,
@@ -1692,6 +1783,59 @@ export function buildCommands(_c: Controller): Command[] {
       keys: [],
       when: (c) => !!c.currentTask()?.notifications.length,
       run: removeNotification,
+    },
+    {
+      id: 'completeOn',
+      title: 'Complete on date…',
+      group: 'Edit',
+      keys: [],
+      when: hasTargets,
+      run: completeOn,
+    },
+    {
+      id: 'dropAll',
+      title: 'Drop all occurrences (stop repeating)',
+      group: 'Edit',
+      keys: [],
+      when: (c) => !!c.currentTask()?.repetition,
+      run: dropAllOccurrences,
+    },
+    {
+      id: 'linkFile',
+      title: 'Link file…',
+      group: 'Edit',
+      keys: [],
+      when: (c) => !!c.currentTask(),
+      run: linkFile,
+    },
+    {
+      id: 'openLink',
+      title: 'Open linked file',
+      group: 'Other',
+      keys: [],
+      when: (c) => !!c.currentTask()?.linkedFileUrls.length,
+      run: (c) => pickLink(c, 'Open linked file', (u) => c.host.openUrl(u)),
+    },
+    {
+      id: 'unlinkFile',
+      title: 'Remove linked file…',
+      group: 'Edit',
+      keys: [],
+      when: (c) => !!c.currentTask()?.linkedFileUrls.length,
+      run: (c) =>
+        pickLink(c, 'Remove linked file', (url) => {
+          const t = c.currentTask()!;
+          void c.edit([{ op: 'task.unlinkFile', id: t.id, url }], 'Link removed');
+        }),
+    },
+    {
+      id: 'perspectiveRules',
+      title: 'Edit perspective rules…',
+      group: 'View',
+      keys: [],
+      when: (c) =>
+        c.state.snap?.perspectives.find((p) => p.id === c.state.perspective)?.kind === 'custom',
+      run: editPerspectiveRules,
     },
 
     // Projects

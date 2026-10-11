@@ -20,6 +20,18 @@ Date options follow `due` and `defer`: the CLI parses them with `parseDateTime()
 
 `getPerspectiveTasks()` needs an open window and switches the user's front window to the requested perspective. Inbox commands traverse `inbox.apply()` instead, so they work without a window and leave the view alone.
 
+## Terminal UI
+
+`of tui` is the one interactive command; it prints no JSON. It never calls the per-command `OmniFocus` methods:
+
+- `getSnapshot()` (`src/lib/snapshot.ts`) reads the whole database in one script, and every view is computed from that snapshot in `src/tui/model.ts` (perspectives, availability, Forecast, Review) and `src/tui/rules.ts` (custom perspective filter rules, evaluated locally so a perspective never switches the user's window).
+- Every change is an `Edit` sent to `applyEdits()`, a JSON-driven interpreter that runs the batch and returns a fresh snapshot in the same round-trip. A batch stops at its first failing edit and reports it in `error`; `"$n"` in an ID names the first object edit `n` created. User values reach the script only through `JSON.stringify`.
+- OmniFocus reports completion through a completed parent or project in `taskStatus`, not `completed`; use `isCompleted` / `isRemaining` from `model.ts`.
+- `src/tui/controller.ts` owns all state and handles every key; `src/tui/view.tsx` renders it with Ink as fixed-width lines, measured with `string-width` as Ink measures them. `src/tui/commands.ts` is the single list of commands: keys, the palette, help, and `of tui run` all read it.
+- The control socket (`src/tui/control.ts`, client in `src/tui/client.ts`) lets `of tui screen/press/type/run/quit` drive a running or `--headless` TUI. It exposes UI state and key presses only; data access for scripts stays in the CLI commands and the MCP server.
+- `src/commands/tui.ts` imports the app lazily, so other commands and `of mcp` never load React or Ink.
+- TUI tests drive the controller against `src/tui/__tests__/fixture.ts`. After changing the edit interpreter, run `bun scripts/selftest-edits.ts`, which writes throwaway `zz-of-tui-selftest` objects to the real database and deletes them.
+
 ## Process exit and runtime
 
 - End with `process.exitCode`. `process.exit()` kills the process before piped stdout drains, truncating output at about 512 bytes (issue #20); `program.exitOverride()` in `src/cli.ts` stops Commander from exiting for the same reason.

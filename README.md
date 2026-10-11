@@ -5,7 +5,7 @@
 
 A command-line interface for OmniFocus on macOS.
 
-> **Fork notice:** this is a fork of [stephendolan/omnifocus-cli](https://github.com/stephendolan/omnifocus-cli). It is adding an interactive terminal UI (`of-tui`), inspired by [linear-tui](https://github.com/k1-c/linear-tui), for managing OmniFocus from the terminal. The layout follows the OmniFocus 4 app (sidebar of Inbox, Projects, Tags, Forecast, Flagged, Perspectives, plus a task list and an inspector), but it is built around keyboard-driven terminal workflows. The TUI is planned and not built yet; everything below describes the existing CLI and MCP server.
+> **Fork notice:** this is a fork of [stephendolan/omnifocus-cli](https://github.com/stephendolan/omnifocus-cli) that adds `of tui`, an interactive terminal UI for OmniFocus inspired by [linear-tui](https://github.com/k1-c/linear-tui). Its layout follows the OmniFocus 4 app (perspectives sidebar, outline, inspector), built around keyboard-driven terminal work. See [Terminal UI](#terminal-ui-of-tui).
 
 ## Installation
 
@@ -27,6 +27,104 @@ of task list --flagged                      # Flagged tasks
 of task create "Buy groceries"              # Quick capture
 of task update "Buy groceries" --complete   # Mark done
 ```
+
+## Terminal UI (`of tui`)
+
+```bash
+of tui
+```
+
+`of tui` opens a full-screen OmniFocus in the terminal: the perspectives sidebar on the left, the outline in the middle, and an inspector with every field of the selected item on the right. It reads the whole database in one call and computes each view locally, so moving around never waits on OmniFocus; edits go to OmniFocus in the background, and simple ones (complete, flag, rename, dates, tags, notes) show on screen before OmniFocus answers. It rereads the database every minute and on `Ctrl+R`, so changes made in OmniFocus or synced from other devices show up.
+
+Press `?` for every shortcut and `Ctrl+K` (or `:`) for the command palette, which lists every command with its key and also opens any task, project, tag, folder, or perspective by name.
+
+### Perspectives
+
+| Key | Perspective |
+|-----|-------------|
+| `1` … `7` | Inbox, Forecast, Flagged, Projects, Tags, Nearby, Review |
+| `8`, `9` | Your custom perspectives, in OmniFocus's order |
+| `g i` `g f` `g l` `g p` `g t` `g r` `g n` | Inbox, Forecast, Flagged, Projects, Tags, Review, Nearby |
+| `g v` | Pick any perspective |
+| `g s` | Search the whole database |
+
+- **Forecast** groups items into Past (overdue), Today, the next six days, and Future, following your OmniFocus settings for planned dates, deferred items, flagged items, and the Forecast tag.
+- **Review** lists projects due for review; `R` marks the project reviewed.
+- **Custom perspectives** are evaluated from their filter rules, so opening one never changes the OmniFocus window. [Omni's documented rules](https://omni-automation.com/omnifocus/perspective.html) are supported; a rule the TUI does not know shows a warning and matches nothing. Omni Automation does not expose a perspective's grouping or sorting, so the TUI groups by project (Completed and Changed group by day).
+- **Nearby** needs device location, which a terminal does not have, so it stays empty.
+
+`v` / `V` cycle the availability filter (Remaining, Available, First Available, Completed, Dropped, All) per perspective, `/` filters the current view as you type, and `F` focuses on the selected project or folder, as Focus does in OmniFocus.
+
+### Keys
+
+| Key | Action |
+|-----|--------|
+| `j` `k` / arrows | Move |
+| `g g` `G` `Ctrl+D` `Ctrl+U` | Top, bottom, half page |
+| `h` `l` / `z` `Z` | Fold and unfold / toggle, toggle all |
+| `Tab` `Shift+Tab` | Move between sidebar, outline, and inspector |
+| `Enter` | Unfold a row; on a task, go to the inspector; in the inspector, edit the selected field |
+| `Space` | Mark (multi-select); most edits then apply to every marked item |
+| `c` | Capture to the Inbox |
+| `o` `O` `a` | New item below, above, inside (an action, project, folder, or tag, depending on the row) |
+| `x` | Complete or uncomplete |
+| `f` | Flag or unflag |
+| `r` | Rename |
+| `e` | Edit the note in `$VISUAL` / `$EDITOR` |
+| `d` `s` `p` | Due, defer, planned date |
+| `E` `w` `t` | Estimate, repeat, tags |
+| `M` | Move to a project, action group, folder, or tag |
+| `[` `]` `>` `<` | Move up, down; indent, outdent |
+| `D` `H` `X` | Drop or restore, put on hold, delete (asks first) |
+| `T` | Parallel / sequential / single actions |
+| `N` | Add a notification |
+| `R` | Mark a project reviewed |
+| `C` | Duplicate |
+| `u` `U` | Undo, redo (OmniFocus's own undo) |
+| `S` | Sync now |
+| `y` `Y` | Copy the `omnifocus:///task/…` link, copy the name |
+| `g o` | Open the item in OmniFocus |
+| `Ctrl+B` `i` | Hide the sidebar, the inspector |
+| `q` | Quit |
+
+The palette has the rest: set project status, review interval, and next review date; complete on a date; drop all occurrences of a repeating task; convert an action to a project; new folder or tag; link, open, and remove linked files; edit a custom perspective's rules as JSON; toggle "complete with last action", a tag's "allows next action", and mutually exclusive child tags; clean up; mark everything shown.
+
+### Typing dates, durations, and repeats
+
+- **Dates:** `today`, `tom 9am`, `fri`, `next week`, `+3d`, `2w`, `in 1 month`, `oct 20`, `10/20`, `2026-10-20 17:30`, `now`. Empty or `none` clears. A date with no time gets your OmniFocus default time for that field.
+- **Durations:** `15`, `30m`, `1h`, `1h30m`, `1.5h`.
+- **Repeats:** `daily`, `weekdays`, `weekly`, `every 2 weeks on mon, thu`, `monthly`, `yearly`, or a raw `FREQ=…` rule, followed by optional `after completion`, `defer` / `planned` (which date the repeat moves; due by default), and `catch up`.
+
+### Capture syntax
+
+`c` takes one task per line. A line with OmniFocus quick-entry syntax is parsed by OmniFocus itself:
+
+```text
+Buy milk @Errands ::Home #mon #fri $15m ! //skim, not whole
+```
+
+`@Tag` adds an existing tag, `::Project` files it in a project, `#date` sets the due date (two of them set defer, then due), `$15m` the estimate, `!` flags it, and `//` starts the note.
+
+### Agents: headless mode
+
+Like linear-tui, the TUI can be driven by an agent:
+
+```bash
+of tui --headless --size 120x40 &   # a TUI with no terminal
+of tui screen                       # what is on screen, as Markdown (--json for JSON)
+of tui press 4jj                    # keys: plain characters, or <Enter> <Esc> <C-k> <S-Tab> …
+of tui type "tomorrow"              # type into the focused field (- reads stdin)
+of tui run "set due date"           # run a palette command by title
+of tui quit
+```
+
+These commands also drive an interactive `of tui` you have open. They work the interface only: the screen, the selection, key presses. To read or change OmniFocus data from a script, use the CLI commands or the [MCP server](#mcp-server); headless mode adds no data access of its own. The control socket is private to your user account.
+
+### Not available
+
+- Forecast shows OmniFocus items only; calendar events come from macOS Calendar and are not exposed to Omni Automation.
+- Attachments show as a count; opening embedded attachments is not supported (linked files open with the palette).
+- Creating a new custom perspective is not possible through Omni Automation; existing ones can have their rules edited.
 
 ## Commands
 
@@ -220,6 +318,8 @@ Notes:
 - An `of` already on your `PATH` may be the upstream release. To exercise your working tree, use `bun run dev` or `node dist/cli.js`.
 - Every command hits your real OmniFocus database, which syncs to your devices. Use read-only commands (`list`, `view`, `count`, `stats`) while developing.
 - Commit `bun.lock` with every `package.json` change; CI installs with `--frozen-lockfile`.
+- TUI tests (`src/tui/__tests__`) drive the controller against a fixture snapshot and never touch OmniFocus. To try the TUI against your database without a terminal, run `bun run dev -- tui --headless` and drive it with `bun run dev -- tui press …`.
+- After changing the edit interpreter in `src/lib/snapshot.ts`, run `bun scripts/selftest-edits.ts`: it runs every edit on throwaway `zz-of-tui-selftest` objects in your real database and deletes them.
 
 See [AGENTS.md](AGENTS.md) for architecture (JXA bridge, command and MCP layout, exit-code rules).
 
